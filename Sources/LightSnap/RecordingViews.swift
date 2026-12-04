@@ -353,10 +353,18 @@ private struct RecordingTimelineView: View {
 
     @ObservedObject var model: RecordingController
     @State private var hoveredSegmentID: UUID?
+    @State private var editingSegmentID: UUID?
     @State private var dragEdit: DragEdit?
+    @FocusState private var scrubFocused: Bool
 
     private var duration: Double { max(0.01, model.seconds) }
     private var progress: Double { min(1, max(0, model.position / duration)) }
+    private var isScrubDisabled: Bool { model.rebuilding || model.phase == .exporting }
+
+    private func seekStep(large: Bool) -> Double {
+        if large { return max(2.0, min(15.0, duration / 8)) }
+        return max(0.5, min(5.0, duration / 20))
+    }
 
     private var statusSummary: String {
         if let edit = dragEdit {
@@ -396,6 +404,10 @@ private struct RecordingTimelineView: View {
                         Divider().frame(height: 11).opacity(0.4)
                         actionButton("仅留当前", help: "仅保留播放头所在的放大段，其余跳过",
                                      disabled: model.activeZoomSegmentID == nil, action: model.keepOnlyActiveZoomSegment)
+                        actionButton("微调", help: "精确调整当前播放头所在放大段的起止时间",
+                                     disabled: model.activeZoomSegmentID == nil) {
+                            editingSegmentID = model.activeZoomSegmentID
+                        }
                         actionButton("拆分", help: "在播放头位置将放大段一分为二",
                                      disabled: !model.canSplitZoomSegment, action: model.splitZoomSegmentAtPlayhead)
                         actionButton("添加", systemImage: "plus", help: "在当前播放头位置添加一段放大",
@@ -455,7 +467,33 @@ private struct RecordingTimelineView: View {
                 .offset(x: min(max(0, playheadX - 5.5), max(0, width - 11)))
         }
         .frame(width: width, height: 22, alignment: .leading)
+        .overlay(
+            RoundedRectangle(cornerRadius: 5)
+                .strokeBorder(RecordingPalette.accent.opacity(scrubFocused ? 0.75 : 0), lineWidth: 1.5)
+        )
         .contentShape(Rectangle())
+        .focusable(!isScrubDisabled)
+        .focused($scrubFocused)
+        .onKeyPress(phases: [.down, .repeat]) { press in
+            guard !isScrubDisabled else { return .ignored }
+            let step = seekStep(large: press.modifiers.contains(.shift))
+            switch press.key {
+            case .leftArrow:
+                model.seek(to: model.position - step)
+                return .handled
+            case .rightArrow:
+                model.seek(to: model.position + step)
+                return .handled
+            case .home:
+                model.seek(to: 0)
+                return .handled
+            case .end:
+                model.seek(to: duration)
+                return .handled
+            default:
+                return .ignored
+            }
+        }
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { value in
@@ -463,8 +501,19 @@ private struct RecordingTimelineView: View {
                     model.seek(to: fraction * duration)
                 }
         )
-        .disabled(model.rebuilding || model.phase == .exporting)
+        .disabled(isScrubDisabled)
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel("播放进度")
+        .accessibilityValue("\(RecordingController.timeLabel(model.position))，共 \(RecordingController.timeLabel(model.seconds))")
+        .accessibilityAdjustableAction { direction in
+            guard !isScrubDisabled else { return }
+            let step = seekStep(large: false)
+            switch direction {
+            case .increment: model.seek(to: model.position + step)
+            case .decrement: model.seek(to: model.position - step)
+            @unknown default: break
+            }
+        }
     }
 
     private func zoomLane(width: CGFloat, playheadX: CGFloat) -> some View {
@@ -586,11 +635,15 @@ private struct RecordingTimelineView: View {
             if hovering { hoveredSegmentID = segment.id }
             else if hoveredSegmentID == segment.id { hoveredSegmentID = nil }
         }
-        .help("\(RecordingController.preciseTimeLabel(displayStart)) – \(RecordingController.preciseTimeLabel(displayEnd)) · \(segment.enabled ? "已保留" : "已跳过")（单击切换，拖动边缘微调，右键更多）")
+        .help("\(RecordingController.preciseTimeLabel(displayStart)) – \(RecordingController.preciseTimeLabel(displayEnd)) · \(segment.enabled ? "已保留" : "已跳过")（\(showHandles ? "单击切换，拖动边缘微调，右键更多" : "单击切换，右键或点「微调」调整起止时间")）")
         .accessibilityLabel("放大片段 \(RecordingController.preciseTimeLabel(displayStart)) 到 \(RecordingController.preciseTimeLabel(displayEnd))，\(segment.enabled ? "已保留" : "已跳过")")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { model.toggleZoomSegment(id: segment.id) }
+        .accessibilityAction(named: "调整起止时间") { editingSegmentID = segment.id }
         .contextMenu {
             Button(segment.enabled ? "停用此段放大" : "保留此段放大") { model.toggleZoomSegment(id: segment.id) }
             Button("仅保留此段") { model.keepOnlyZoomSegment(id: segment.id) }
+            Button("调整起止时间…") { editingSegmentID = segment.id }
             Button("跳到此段预览") { model.previewZoomSegment(id: segment.id) }
             Divider()
             if canSplitAtPlayhead {
@@ -600,7 +653,15 @@ private struct RecordingTimelineView: View {
             }
             Button("删除此段", role: .destructive) { model.deleteZoomSegment(id: segment.id) }
         }
-        .offset(x: drawOriginX)
+        .popover(isPresented: Binding(
+            get: { editingSegmentID == segment.id },
+            set: { if !$0, editingSegmentID == segment.id { editingSegmentID = nil } }
+        ), arrowEdge: .top) {
+            ZoomSegmentBoundaryPopover(model: model, segmentID: segment.id) {
+                if editingSegmentID == segment.id { editingSegmentID = nil }
+            }
+        }
+        .padding(.leading, drawOriginX)
     }
 
     private func updateTrim(segment: RecordingZoomSegment, edge: TrimEdge, locationX: CGFloat, width: CGFloat) {
@@ -649,6 +710,153 @@ private struct ZoomTrimHandle: View {
         guard active != cursorPushed else { return }
         cursorPushed = active
         if active { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+    }
+}
+
+private struct ZoomSegmentBoundaryPopover: View {
+    @ObservedObject var model: RecordingController
+    let segmentID: UUID
+    let onClose: () -> Void
+    @State private var draftStart = 0.0
+    @State private var draftEnd = 0.0
+    @State private var editingStart = false
+    @State private var editingEnd = false
+
+    private var duration: Double { max(0.01, model.seconds) }
+
+    var body: some View {
+        if let index = model.zoomSegments.firstIndex(where: { $0.id == segmentID }),
+           let bounds = RecordingZoomEditor.allowedBounds(at: index, in: model.zoomSegments, duration: duration) {
+            let segment = model.zoomSegments[index]
+            let minLength = min(RecordingZoomEditor.minimumDuration, min(segment.end - segment.start, bounds.upperBound - bounds.lowerBound))
+            let startLower = bounds.lowerBound
+            let startUpper = max(startLower, segment.end - minLength)
+            let endLower = min(bounds.upperBound, segment.start + minLength)
+            let endUpper = bounds.upperBound
+            let shownStart = editingStart ? draftStart : segment.start
+            let shownEnd = editingEnd ? draftEnd : segment.end
+            let canSetStartToPlayhead = model.position >= startLower - 0.001 && model.position <= startUpper + 0.001
+            let canSetEndToPlayhead = model.position >= endLower - 0.001 && model.position <= endUpper + 0.001
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("调整放大起止时间").font(.system(size: 12, weight: .semibold))
+                    Spacer()
+                    Text(String(format: "%.1fs", max(0, shownEnd - shownStart)))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(RecordingPalette.accent)
+                }
+
+                boundaryRow(
+                    title: "开始",
+                    value: shownStart,
+                    lower: startLower,
+                    upper: startUpper,
+                    canUsePlayhead: canSetStartToPlayhead,
+                    onDraft: { draftStart = $0; editingStart = true },
+                    onCommit: {
+                        let target = draftStart
+                        editingStart = false
+                        model.trimZoomSegment(id: segmentID, start: target)
+                    },
+                    onStep: { delta in
+                        model.trimZoomSegment(id: segmentID, start: segment.start + delta)
+                    },
+                    onUsePlayhead: {
+                        model.trimZoomSegment(id: segmentID, start: model.position)
+                    }
+                )
+
+                boundaryRow(
+                    title: "结束",
+                    value: shownEnd,
+                    lower: endLower,
+                    upper: endUpper,
+                    canUsePlayhead: canSetEndToPlayhead,
+                    onDraft: { draftEnd = $0; editingEnd = true },
+                    onCommit: {
+                        let target = draftEnd
+                        editingEnd = false
+                        model.trimZoomSegment(id: segmentID, end: target)
+                    },
+                    onStep: { delta in
+                        model.trimZoomSegment(id: segmentID, end: segment.end + delta)
+                    },
+                    onUsePlayhead: {
+                        model.trimZoomSegment(id: segmentID, end: model.position)
+                    }
+                )
+
+                Text("可调范围 \(RecordingController.preciseTimeLabel(bounds.lowerBound)) – \(RecordingController.preciseTimeLabel(bounds.upperBound))")
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .padding(14)
+            .frame(width: 268)
+            .preferredColorScheme(.dark)
+            .tint(RecordingPalette.accent)
+            .onAppear {
+                draftStart = segment.start
+                draftEnd = segment.end
+            }
+            .onChange(of: segment) { _, updated in
+                if !editingStart { draftStart = updated.start }
+                if !editingEnd { draftEnd = updated.end }
+            }
+        } else {
+            Color.clear.frame(width: 1, height: 1).onAppear(perform: onClose)
+        }
+    }
+
+    private func boundaryRow(
+        title: String,
+        value: Double,
+        lower: Double,
+        upper: Double,
+        canUsePlayhead: Bool,
+        onDraft: @escaping (Double) -> Void,
+        onCommit: @escaping () -> Void,
+        onStep: @escaping (Double) -> Void,
+        onUsePlayhead: @escaping () -> Void
+    ) -> some View {
+        let adjustable = upper - lower >= 0.05
+        let safeUpper = max(lower + 0.05, upper)
+        let clampedValue = min(safeUpper, max(lower, value))
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(title).font(.system(size: 11)).foregroundStyle(.secondary)
+                Text(RecordingController.preciseTimeLabel(value))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Button("-0.1") { onStep(-0.1) }
+                    .buttonStyle(.bordered).controlSize(.mini)
+                    .disabled(value <= lower + 0.001)
+                    .accessibilityLabel("\(title)提前 0.1 秒")
+                Button("+0.1") { onStep(0.1) }
+                    .buttonStyle(.bordered).controlSize(.mini)
+                    .disabled(value >= upper - 0.001)
+                    .accessibilityLabel("\(title)延后 0.1 秒")
+                Button("播放头", action: onUsePlayhead)
+                    .buttonStyle(.bordered).controlSize(.mini)
+                    .disabled(!canUsePlayhead)
+                    .help("将\(title)时间设为当前播放头位置")
+            }
+            Slider(
+                value: Binding(
+                    get: { clampedValue },
+                    set: { onDraft($0) }
+                ),
+                in: lower...safeUpper,
+                onEditingChanged: { editing in
+                    if !editing { onCommit() }
+                }
+            )
+            .controlSize(.small)
+            .disabled(!adjustable)
+            .accessibilityLabel("\(title)时间")
+            .accessibilityValue(RecordingController.preciseTimeLabel(value))
+        }
     }
 }
 

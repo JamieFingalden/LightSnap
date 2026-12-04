@@ -156,19 +156,28 @@ public enum RecordingZoomEditor {
         return updated
     }
 
-    public static func trimmed(at index: Int, start: Double? = nil, end: Double? = nil, in segments: [RecordingZoomSegment], duration: Double) -> [RecordingZoomSegment] {
-        guard segments.indices.contains(index), duration.isFinite, duration > 0 else { return segments }
-        var updated = segments
-        var segment = updated[index]
+    public static func allowedBounds(at index: Int, in segments: [RecordingZoomSegment], duration: Double) -> ClosedRange<Double>? {
+        guard segments.indices.contains(index), duration.isFinite, duration > 0 else { return nil }
+        let segment = segments[index]
         let minBound: Double
         let maxBound: Double
         if segment.enabled {
-            minBound = updated[..<index].last(where: \.enabled)?.end ?? 0
-            maxBound = updated[(index + 1)...].first(where: \.enabled)?.start ?? duration
+            minBound = segments[..<index].last(where: \.enabled)?.end ?? 0
+            maxBound = segments[(index + 1)...].first(where: \.enabled)?.start ?? duration
         } else {
-            minBound = index > 0 ? updated[index - 1].end : 0
-            maxBound = index + 1 < updated.count ? updated[index + 1].start : duration
+            minBound = index > 0 ? segments[index - 1].end : 0
+            maxBound = index + 1 < segments.count ? segments[index + 1].start : duration
         }
+        guard maxBound >= minBound else { return nil }
+        return minBound...maxBound
+    }
+
+    public static func trimmed(at index: Int, start: Double? = nil, end: Double? = nil, in segments: [RecordingZoomSegment], duration: Double) -> [RecordingZoomSegment] {
+        guard let bounds = allowedBounds(at: index, in: segments, duration: duration) else { return segments }
+        var updated = segments
+        var segment = updated[index]
+        let minBound = bounds.lowerBound
+        let maxBound = bounds.upperBound
         let minLength = min(minimumDuration, min(segment.end - segment.start, maxBound - minBound))
         if let start, start.isFinite {
             segment.start = min(segment.end - minLength, max(minBound, start))
