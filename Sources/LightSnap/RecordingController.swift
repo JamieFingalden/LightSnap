@@ -28,6 +28,8 @@ final class RecordingController: NSObject, ObservableObject, NSWindowDelegate {
     @Published var isPlaying = false
     @Published var exportProgress = 0.0
     @Published var lastExport: URL?
+    @Published var zoomSegments: [RecordingZoomSegment] = []
+    @Published private(set) var clickTimes: [Double] = []
     @Published private(set) var document: RecordingDocument?
     let player = AVPlayer()
     var canStart: (() -> Bool)?
@@ -36,6 +38,18 @@ final class RecordingController: NSObject, ObservableObject, NSWindowDelegate {
     var cameraSession: AVCaptureSession? { options.cameraID.isEmpty ? nil : capture?.cameraSession }
     var isBusy: Bool { ![Phase.idle, .preview].contains(phase) }
     var isRecording: Bool { phase == .recording || phase == .paused }
+    var hasZoomTrack: Bool { style.autoZoom && document?.manifest.pointers.isEmpty == false }
+    var enabledZoomCount: Int { zoomSegments.filter(\.enabled).count }
+    var activeZoomSegmentID: UUID? { RecordingZoomEditor.segmentIndex(at: position, in: zoomSegments).map { zoomSegments[$0].id } }
+    var canAddZoomSegment: Bool { RecordingZoomEditor.makeSegment(at: position, in: zoomSegments, duration: seconds) != nil }
+    var canSplitZoomSegment: Bool { RecordingZoomEditor.canSplit(at: position, in: zoomSegments) }
+    var isZoomSegmentsModified: Bool {
+        guard zoomSegments.count == defaultZoomSegments.count else { return true }
+        return zip(zoomSegments, defaultZoomSegments).contains { a, b in
+            a.enabled != b.enabled || abs(a.start - b.start) > 0.01 || abs(a.end - b.end) > 0.01
+        }
+    }
+    private var persistedZoomSegments: [RecordingZoomSegment]? { isZoomSegmentsModified ? zoomSegments : nil }
     var videoAspectRatio: CGFloat {
         guard let document else { return 16.0 / 9 }
         let size = style.outputSize(source: document.manifest.size)
@@ -67,13 +81,17 @@ final class RecordingController: NSObject, ObservableObject, NSWindowDelegate {
     private var startupFailure: Error?
     private var startedAt = 0.0
     private var previousApplication: NSRunningApplication?
+    private var defaultZoomSegments: [RecordingZoomSegment] = []
 
     override init() {
         super.init()
         if let data = UserDefaults.standard.data(forKey: "recordingOptions.v1"), let value = try? JSONDecoder().decode(RecordingOptions.self, from: data) { options = value }
         if !(0...2).contains(options.sourceKind) { options.sourceKind = 0 }
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 10), queue: .main) { [weak self] time in
-            MainActor.assumeIsolated { self?.position = max(0, time.seconds.isFinite ? time.seconds : 0) }
+            MainActor.assumeIsolated {
+                guard let self, !self.rebuilding else { return }
+                self.position = max(0, time.seconds.isFinite ? time.seconds : 0)
+            }
         }
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] notification in
             MainActor.assumeIsolated {
@@ -387,6 +405,13 @@ final class RecordingController: NSObject, ObservableObject, NSWindowDelegate {
         style = document.manifest.style
         seconds = document.manifest.duration
         position = 0
+        clickTimes = document.manifest.pointers.filter { $0.clicked && $0.visible }.map(\.time)
+        defaultZoomSegments = RecordingMotion.defaultZoomSegments(pointers: document.manifest.pointers, duration: document.manifest.duration)
+        if let saved = document.manifest.zoomSegments {
+            zoomSegments = RecordingZoomEditor.sanitized(saved, duration: document.manifest.duration)
+        } else {
+            zoomSegments = defaultZoomSegments
+        }
         lastExport = nil
         message = ""
         error = nil
@@ -415,13 +440,15 @@ final class RecordingController: NSObject, ObservableObject, NSWindowDelegate {
         previewTask?.cancel()
         rebuilding = true
         let currentStyle = style
+        let currentZoomSegments = zoomSegments
+        let savedZoomSegments = persistedZoomSegments
         let currentPosition = position
         let playing = isPlaying
         player.pause()
         previewTask = Task {
             do {
                 try await Task.sleep(for: .milliseconds(180))
-                let composition = try await RecordingComposition.make(document: document, style: currentStyle)
+                let composition = try await RecordingComposition.make(document: document, style: currentStyle, zoomSegments: currentZoomSegments)
                 try Task.checkCancellation()
                 let item = composition.playerItem()
                 itemObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
@@ -432,12 +459,83 @@ final class RecordingController: NSObject, ObservableObject, NSWindowDelegate {
                 try Task.checkCancellation()
                 if playing { player.play() }
                 document.manifest.style = currentStyle
+                document.manifest.zoomSegments = savedZoomSegments
                 try document.save()
                 rebuilding = false
             } catch {
                 if !Task.isCancelled { self.error = error.localizedDescription; rebuilding = false }
             }
         }
+    }
+
+    private func applyZoomSegments(_ updated: [RecordingZoomSegment]) {
+        guard phase == .preview, updated != zoomSegments else { return }
+        zoomSegments = updated
+        document?.manifest.zoomSegments = persistedZoomSegments
+        refreshPreview()
+    }
+
+    func toggleZoomSegment(id: UUID) {
+        guard let index = zoomSegments.firstIndex(where: { $0.id == id }) else { return }
+        var updated = zoomSegments
+        updated[index].enabled.toggle()
+        applyZoomSegments(updated)
+    }
+
+    func keepOnlyZoomSegment(id: UUID) {
+        guard zoomSegments.contains(where: { $0.id == id }) else { return }
+        applyZoomSegments(RecordingZoomEditor.keepingOnly(id: id, in: zoomSegments))
+    }
+
+    func keepOnlyActiveZoomSegment() {
+        guard let id = activeZoomSegmentID else { return }
+        keepOnlyZoomSegment(id: id)
+    }
+
+    func toggleAllZoomSegments() {
+        guard !zoomSegments.isEmpty else { return }
+        let enableAll = enabledZoomCount < zoomSegments.count
+        let updated = zoomSegments.map { RecordingZoomSegment(id: $0.id, start: $0.start, end: $0.end, enabled: enableAll) }
+        applyZoomSegments(updated)
+    }
+
+    func addZoomSegmentAtPlayhead() {
+        guard let segment = RecordingZoomEditor.makeSegment(at: position, in: zoomSegments, duration: seconds) else { return }
+        applyZoomSegments(RecordingZoomEditor.inserting(segment, into: zoomSegments))
+    }
+
+    func splitZoomSegmentAtPlayhead() {
+        guard let updated = RecordingZoomEditor.split(at: position, in: zoomSegments) else { return }
+        applyZoomSegments(updated)
+    }
+
+    func splitZoomSegment(id: UUID, at time: Double) {
+        guard let index = zoomSegments.firstIndex(where: { $0.id == id }),
+              time >= zoomSegments[index].start, time <= zoomSegments[index].end,
+              let updated = RecordingZoomEditor.split(at: time, in: zoomSegments) else { return }
+        applyZoomSegments(updated)
+    }
+
+    func trimZoomSegment(id: UUID, start: Double? = nil, end: Double? = nil) {
+        guard let index = zoomSegments.firstIndex(where: { $0.id == id }) else { return }
+        applyZoomSegments(RecordingZoomEditor.trimmed(at: index, start: start, end: end, in: zoomSegments, duration: seconds))
+    }
+
+    func deleteZoomSegment(id: UUID) {
+        guard let index = zoomSegments.firstIndex(where: { $0.id == id }) else { return }
+        var updated = zoomSegments
+        updated.remove(at: index)
+        applyZoomSegments(updated)
+    }
+
+    func resetZoomSegments() {
+        applyZoomSegments(defaultZoomSegments)
+    }
+
+    func previewZoomSegment(id: UUID) {
+        guard let segment = zoomSegments.first(where: { $0.id == id }) else { return }
+        let target = min(segment.end, segment.start + min(0.65, (segment.end - segment.start) / 2))
+        seek(to: target)
     }
 
     func togglePlayback() {
@@ -451,8 +549,8 @@ final class RecordingController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func seek(to value: Double) {
-        position = value
-        player.seek(to: CMTime(seconds: value, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        position = min(max(0, value), max(0, seconds))
+        player.seek(to: CMTime(seconds: position, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
     func export(gif: Bool) {
@@ -473,7 +571,7 @@ final class RecordingController: NSObject, ObservableObject, NSWindowDelegate {
             self.isPlaying = false
             Task {
                 do {
-                    try await self.exporter.export(document: document, style: self.style, to: url, gif: gif) { [weak self] progress in self?.exportProgress = progress }
+                    try await self.exporter.export(document: document, style: self.style, zoomSegments: self.zoomSegments, to: url, gif: gif) { [weak self] progress in self?.exportProgress = progress }
                     self.lastExport = url
                     self.message = "已导出：\(url.lastPathComponent)"
                 } catch {
@@ -548,6 +646,7 @@ final class RecordingController: NSObject, ObservableObject, NSWindowDelegate {
             player.replaceCurrentItem(with: nil)
             if let document {
                 document.manifest.style = style
+                document.manifest.zoomSegments = persistedZoomSegments
                 do { try document.save() }
                 catch { self.error = error.localizedDescription; return false }
             }
@@ -564,5 +663,15 @@ final class RecordingController: NSObject, ObservableObject, NSWindowDelegate {
     static func timeLabel(_ time: Double) -> String {
         let value = max(0, Int(time.isFinite ? time : 0))
         return value >= 3600 ? String(format: "%d:%02d:%02d", value / 3600, value / 60 % 60, value % 60) : String(format: "%02d:%02d", value / 60, value % 60)
+    }
+
+    static func preciseTimeLabel(_ time: Double) -> String {
+        let safe = max(0, time.isFinite ? time : 0)
+        let tenths = Int((safe * 10).rounded())
+        let whole = tenths / 10
+        let frac = tenths % 10
+        return whole >= 3600
+            ? String(format: "%d:%02d:%02d.%d", whole / 3600, whole / 60 % 60, whole % 60, frac)
+            : String(format: "%02d:%02d.%d", whole / 60, whole % 60, frac)
     }
 }

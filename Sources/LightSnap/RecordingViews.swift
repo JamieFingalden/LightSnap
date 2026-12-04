@@ -1,5 +1,7 @@
+import AppKit
 import SwiftUI
 import AVKit
+import CaptureCore
 
 private enum RecordingPalette {
     static let base = Color(red: 0.085, green: 0.09, blue: 0.11)
@@ -261,13 +263,9 @@ struct RecordingPreviewView: View {
     }
 
     private var playback: some View {
-        HStack(spacing: 13) {
-            Button(action: model.togglePlayback) { Image(systemName: model.isPlaying ? "pause.fill" : "play.fill").frame(width: 28, height: 28) }
-                .buttonStyle(.plain).keyboardShortcut(.space, modifiers: []).accessibilityLabel(model.isPlaying ? "暂停播放" : "播放录屏")
-            Text(RecordingController.timeLabel(model.position)).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
-            Slider(value: Binding(get: { model.position }, set: { model.seek(to: $0) }), in: 0...max(0.01, model.seconds)).accessibilityLabel("播放进度")
-            Text(RecordingController.timeLabel(model.seconds)).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
-        }.padding(.horizontal, 28).padding(.bottom, 22).disabled(model.rebuilding || model.phase == .exporting)
+        RecordingTimelineView(model: model)
+            .padding(.horizontal, 24)
+            .padding(.bottom, 18)
     }
 
     private var canvasControls: some View {
@@ -297,7 +295,13 @@ struct RecordingPreviewView: View {
     private var motionControls: some View {
         RecordingSection("镜头与鼠标", symbol: "cursorarrow.motionlines") {
             Toggle("自动缩放", isOn: $model.style.autoZoom)
-            if model.style.autoZoom { RecordingSlider("放大倍数", value: $model.style.zoomAmount, range: 1.2...2.5, label: String(format: "%.1f×", model.style.zoomAmount)) }
+            if model.style.autoZoom {
+                RecordingSlider("放大倍数", value: $model.style.zoomAmount, range: 1.2...2.5, label: String(format: "%.1f×", model.style.zoomAmount))
+                Text(model.zoomSegments.isEmpty
+                     ? "未检测到点击放大，可在下方轨道手动添加。"
+                     : "已保留 \(model.enabledZoomCount) / \(model.zoomSegments.count) 段，可在下方轨道勾选或拖动微调。")
+                    .font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             Toggle("平滑鼠标移动", isOn: $model.style.smoothCursor)
             RecordingSlider("鼠标大小", value: $model.style.cursorSize, range: 0...3, label: String(format: "%.1f×", model.style.cursorSize))
             Toggle("闲置时隐藏鼠标", isOn: $model.style.hideIdleCursor)
@@ -335,6 +339,316 @@ struct RecordingPreviewView: View {
             Picker("帧率", selection: $model.style.frameRate) { Text("30 fps").tag(30); Text("60 fps").tag(60) }
             Text("GIF 使用 960 px / 15 fps，不含声音。").font(.system(size: 10)).foregroundStyle(.secondary)
         }
+    }
+}
+
+private struct RecordingTimelineView: View {
+    private enum TrimEdge { case leading, trailing }
+    private struct DragEdit {
+        let id: UUID
+        let edge: TrimEdge
+        var start: Double
+        var end: Double
+    }
+
+    @ObservedObject var model: RecordingController
+    @State private var hoveredSegmentID: UUID?
+    @State private var dragEdit: DragEdit?
+
+    private var duration: Double { max(0.01, model.seconds) }
+    private var progress: Double { min(1, max(0, model.position / duration)) }
+
+    private var statusSummary: String {
+        if let edit = dragEdit {
+            return "\(RecordingController.preciseTimeLabel(edit.start)) – \(RecordingController.preciseTimeLabel(edit.end))"
+        }
+        if let id = hoveredSegmentID, let segment = model.zoomSegments.first(where: { $0.id == id }) {
+            return "\(RecordingController.preciseTimeLabel(segment.start)) – \(RecordingController.preciseTimeLabel(segment.end)) · \(segment.enabled ? "已保留" : "已跳过")"
+        }
+        return model.zoomSegments.isEmpty ? "暂无放大段" : "放大 \(model.enabledZoomCount)/\(model.zoomSegments.count)"
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button(action: model.togglePlayback) {
+                        Image(systemName: model.isPlaying ? "pause.fill" : "play.fill").frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut(.space, modifiers: [])
+                    .accessibilityLabel(model.isPlaying ? "暂停播放" : "播放录屏")
+                    .disabled(model.rebuilding || model.phase == .exporting)
+                    HStack(spacing: 4) {
+                        Text(RecordingController.timeLabel(model.position)).foregroundStyle(.primary)
+                        Text("/").foregroundStyle(.tertiary)
+                        Text(RecordingController.timeLabel(model.seconds)).foregroundStyle(.secondary)
+                    }
+                    .font(.system(size: 11, design: .monospaced))
+                }
+                Spacer(minLength: 8)
+                if model.hasZoomTrack {
+                    HStack(spacing: 6) {
+                        Text(statusSummary)
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(dragEdit != nil ? RecordingPalette.accent : .secondary)
+                            .lineLimit(1)
+                        Divider().frame(height: 11).opacity(0.4)
+                        actionButton("仅留当前", help: "仅保留播放头所在的放大段，其余跳过",
+                                     disabled: model.activeZoomSegmentID == nil, action: model.keepOnlyActiveZoomSegment)
+                        actionButton("拆分", help: "在播放头位置将放大段一分为二",
+                                     disabled: !model.canSplitZoomSegment, action: model.splitZoomSegmentAtPlayhead)
+                        actionButton("添加", systemImage: "plus", help: "在当前播放头位置添加一段放大",
+                                     disabled: !model.canAddZoomSegment, action: model.addZoomSegmentAtPlayhead)
+                        actionButton(model.zoomSegments.isEmpty || model.enabledZoomCount < model.zoomSegments.count ? "全选" : "全不选",
+                                     help: model.zoomSegments.isEmpty || model.enabledZoomCount < model.zoomSegments.count ? "保留全部放大段" : "跳过全部放大段",
+                                     disabled: model.zoomSegments.isEmpty, action: model.toggleAllZoomSegments)
+                        actionButton("重置", help: "恢复根据点击自动识别的放大段",
+                                     disabled: !model.isZoomSegmentsModified, action: model.resetZoomSegments)
+                    }
+                    .disabled(model.phase == .exporting)
+                }
+            }
+            GeometryReader { proxy in
+                let width = max(1, proxy.size.width)
+                let playheadX = width * progress
+                VStack(spacing: 6) {
+                    scrubLane(width: width, playheadX: playheadX)
+                    if model.hasZoomTrack {
+                        zoomLane(width: width, playheadX: playheadX)
+                    }
+                }
+            }
+            .frame(height: model.hasZoomTrack ? 58 : 22)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(RecordingPalette.panel, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.07)))
+        }
+    }
+
+    private func actionButton(_ title: String, systemImage: String? = nil, help: String, disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 2) {
+                if let systemImage { Image(systemName: systemImage).font(.system(size: 9, weight: .semibold)) }
+                Text(title)
+            }
+            .font(.system(size: 11))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(.white.opacity(disabled ? 0.03 : 0.08), in: RoundedRectangle(cornerRadius: 5))
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(disabled ? .tertiary : .primary)
+        .disabled(disabled)
+        .help(help)
+    }
+
+    private func scrubLane(width: CGFloat, playheadX: CGFloat) -> some View {
+        ZStack(alignment: .leading) {
+            Capsule().fill(.white.opacity(0.14)).frame(height: 4)
+            Capsule().fill(RecordingPalette.accent).frame(width: max(0, playheadX), height: 4)
+            Circle()
+                .fill(.white)
+                .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
+                .frame(width: 11, height: 11)
+                .offset(x: min(max(0, playheadX - 5.5), max(0, width - 11)))
+        }
+        .frame(width: width, height: 22, alignment: .leading)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    let fraction = min(max(0, value.location.x / width), 1)
+                    model.seek(to: fraction * duration)
+                }
+        )
+        .disabled(model.rebuilding || model.phase == .exporting)
+        .accessibilityLabel("播放进度")
+    }
+
+    private func zoomLane(width: CGFloat, playheadX: CGFloat) -> some View {
+        ZStack(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color.black.opacity(0.22))
+                .frame(width: width, height: 28)
+                .contentShape(Rectangle())
+                .onTapGesture(coordinateSpace: .named("zoomTrack")) { location in
+                    guard !model.rebuilding else { return }
+                    let fraction = min(max(0, location.x / width), 1)
+                    model.seek(to: fraction * duration)
+                }
+
+            ForEach(model.zoomSegments) { segment in
+                zoomCapsule(segment: segment, width: width)
+            }
+
+            ForEach(Array(model.clickTimes.enumerated()), id: \.offset) { _, clickTime in
+                let x = min(max(1.5, width * (clickTime / duration)), max(1.5, width - 1.5))
+                Circle()
+                    .fill(.white.opacity(0.42))
+                    .frame(width: 2.5, height: 2.5)
+                    .offset(x: x - 1.25, y: 12)
+                    .allowsHitTesting(false)
+            }
+
+            if model.zoomSegments.isEmpty {
+                Text("暂无放大片段 · 点击「添加」在当前位置创建")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.38))
+                    .frame(width: width, height: 28)
+                    .allowsHitTesting(false)
+            }
+
+            RoundedRectangle(cornerRadius: 1)
+                .fill(.white.opacity(0.82))
+                .frame(width: 1.5, height: 30)
+                .offset(x: min(max(0, playheadX - 0.75), max(0, width - 1.5)))
+                .allowsHitTesting(false)
+        }
+        .frame(width: width, height: 30, alignment: .leading)
+        .coordinateSpace(name: "zoomTrack")
+        .disabled(model.phase == .exporting)
+    }
+
+    @ViewBuilder
+    private func zoomCapsule(segment: RecordingZoomSegment, width: CGFloat) -> some View {
+        let isDragging = dragEdit?.id == segment.id
+        let displayStart = isDragging ? (dragEdit?.start ?? segment.start) : segment.start
+        let displayEnd = isDragging ? (dragEdit?.end ?? segment.end) : segment.end
+        let rawStartX = width * (displayStart / duration)
+        let rawEndX = width * (displayEnd / duration)
+        let visualWidth = min(width, max(12, rawEndX - rawStartX))
+        let drawWidth = visualWidth > 14 ? visualWidth - 2 : visualWidth
+        let centerX = (rawStartX + rawEndX) / 2
+        let originX = min(max(0, centerX - visualWidth / 2), max(0, width - visualWidth))
+        let drawOriginX = originX + (visualWidth - drawWidth) / 2
+        let isHovered = hoveredSegmentID == segment.id
+        let showHandles = drawWidth >= 24
+        let midTime = (segment.start + segment.end) / 2
+        let playheadInside = model.position >= segment.start && model.position <= segment.end
+        let canSplitAtPlayhead = playheadInside && RecordingZoomEditor.canSplit(at: model.position, in: model.zoomSegments)
+        let canSplitAtMid = RecordingZoomEditor.canSplit(at: midTime, in: model.zoomSegments)
+
+        ZStack {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(segment.enabled
+                      ? RecordingPalette.accent.opacity(isHovered || isDragging ? 0.50 : 0.34)
+                      : Color.white.opacity(isHovered || isDragging ? 0.12 : 0.05))
+                .overlay {
+                    if segment.enabled {
+                        RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(RecordingPalette.accent.opacity(isHovered || isDragging ? 0.98 : 0.75),
+                                          lineWidth: isHovered || isDragging ? 1.5 : 1)
+                    } else {
+                        RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(.white.opacity(isHovered || isDragging ? 0.45 : 0.24),
+                                          style: StrokeStyle(lineWidth: 1, dash: [3, 2.5]))
+                    }
+                }
+                .contentShape(RoundedRectangle(cornerRadius: 6))
+                .onTapGesture { model.toggleZoomSegment(id: segment.id) }
+
+            Group {
+                if drawWidth >= 74 {
+                    HStack(spacing: 3) {
+                        Image(systemName: segment.enabled ? "plus.magnifyingglass" : "minus.magnifyingglass")
+                            .font(.system(size: 9, weight: .semibold))
+                        Text(String(format: "%.1fs", max(0, displayEnd - displayStart)))
+                            .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    }
+                } else if drawWidth >= 28 {
+                    Image(systemName: segment.enabled ? "plus.magnifyingglass" : "minus.magnifyingglass")
+                        .font(.system(size: 9, weight: .semibold))
+                }
+            }
+            .foregroundStyle(segment.enabled ? .white.opacity(0.95) : .white.opacity(0.38))
+            .allowsHitTesting(false)
+
+            if showHandles {
+                HStack(spacing: 0) {
+                    ZoomTrimHandle(emphasized: isHovered || isDragging, enabled: segment.enabled) { x in
+                        updateTrim(segment: segment, edge: .leading, locationX: x, width: width)
+                    } onEnd: {
+                        commitTrim(segmentID: segment.id)
+                    }
+                    Spacer(minLength: 0)
+                    ZoomTrimHandle(emphasized: isHovered || isDragging, enabled: segment.enabled) { x in
+                        updateTrim(segment: segment, edge: .trailing, locationX: x, width: width)
+                    } onEnd: {
+                        commitTrim(segmentID: segment.id)
+                    }
+                }
+            }
+        }
+        .frame(width: drawWidth, height: 22)
+        .onHover { hovering in
+            if hovering { hoveredSegmentID = segment.id }
+            else if hoveredSegmentID == segment.id { hoveredSegmentID = nil }
+        }
+        .help("\(RecordingController.preciseTimeLabel(displayStart)) – \(RecordingController.preciseTimeLabel(displayEnd)) · \(segment.enabled ? "已保留" : "已跳过")（单击切换，拖动边缘微调，右键更多）")
+        .accessibilityLabel("放大片段 \(RecordingController.preciseTimeLabel(displayStart)) 到 \(RecordingController.preciseTimeLabel(displayEnd))，\(segment.enabled ? "已保留" : "已跳过")")
+        .contextMenu {
+            Button(segment.enabled ? "停用此段放大" : "保留此段放大") { model.toggleZoomSegment(id: segment.id) }
+            Button("仅保留此段") { model.keepOnlyZoomSegment(id: segment.id) }
+            Button("跳到此段预览") { model.previewZoomSegment(id: segment.id) }
+            Divider()
+            if canSplitAtPlayhead {
+                Button("在播放头处拆分") { model.splitZoomSegment(id: segment.id, at: model.position) }
+            } else if canSplitAtMid {
+                Button("从中间拆分") { model.splitZoomSegment(id: segment.id, at: midTime) }
+            }
+            Button("删除此段", role: .destructive) { model.deleteZoomSegment(id: segment.id) }
+        }
+        .offset(x: drawOriginX)
+    }
+
+    private func updateTrim(segment: RecordingZoomSegment, edge: TrimEdge, locationX: CGFloat, width: CGFloat) {
+        guard let index = model.zoomSegments.firstIndex(where: { $0.id == segment.id }) else { return }
+        let time = min(max(0, Double(locationX / width)), 1) * duration
+        let updated = RecordingZoomEditor.trimmed(at: index,
+                                                  start: edge == .leading ? time : nil,
+                                                  end: edge == .trailing ? time : nil,
+                                                  in: model.zoomSegments, duration: duration)
+        guard let clamped = updated.first(where: { $0.id == segment.id }) else { return }
+        dragEdit = DragEdit(id: segment.id, edge: edge, start: clamped.start, end: clamped.end)
+    }
+
+    private func commitTrim(segmentID: UUID) {
+        guard let edit = dragEdit, edit.id == segmentID else { return }
+        dragEdit = nil
+        model.trimZoomSegment(id: segmentID, start: edit.start, end: edit.end)
+    }
+}
+
+private struct ZoomTrimHandle: View {
+    let emphasized: Bool
+    let enabled: Bool
+    let onDrag: (CGFloat) -> Void
+    let onEnd: () -> Void
+    @State private var cursorPushed = false
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 1)
+                .fill(.white.opacity(emphasized ? (enabled ? 0.85 : 0.55) : (enabled ? 0.35 : 0.18)))
+                .frame(width: 2, height: 9)
+        }
+        .frame(width: 7, height: 22)
+        .contentShape(Rectangle())
+        .onHover { setResizeCursor($0) }
+        .onDisappear { setResizeCursor(false) }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .named("zoomTrack"))
+                .onChanged { value in onDrag(value.location.x) }
+                .onEnded { _ in onEnd() }
+        )
+    }
+
+    private func setResizeCursor(_ active: Bool) {
+        guard active != cursorPushed else { return }
+        cursorPushed = active
+        if active { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
     }
 }
 

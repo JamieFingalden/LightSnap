@@ -85,6 +85,7 @@ struct RecordingManifest: Codable, Sendable {
     var pointers: [RecordingPointer] = []
     var shortcuts: [RecordingShortcut] = []
     var cursors: [RecordedCursor] = []
+    var zoomSegments: [RecordingZoomSegment]? = nil
     var style = RecordingStyle()
 }
 

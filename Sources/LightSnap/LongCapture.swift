@@ -12,7 +12,6 @@ private final class ScrollWorker: NSObject, SCStreamOutput, @unchecked Sendable 
     private var previousImage: CGImage?
     private var stopped = false
     private var lastMessage = ""
-    private var lastShift = 0
     private var uncertainStreak = 0
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -39,7 +38,7 @@ private final class ScrollWorker: NSObject, SCStreamOutput, @unchecked Sendable 
                         notify("已截取 \(document.height) px · 请继续缓慢向下滚动")
                     case .uncertain:
                         uncertainStreak += 1
-                        notify(uncertainAdvice(frameHeight: gray.height))
+                        notify(uncertainAdvice())
                     case .append(let shift):
                         try accept(shift: shift, image: image, gray: gray, document: document)
                     }
@@ -65,23 +64,15 @@ private final class ScrollWorker: NSObject, SCStreamOutput, @unchecked Sendable 
         try document.append(strip)
         previous = gray
         previousImage = image
-        lastShift = shift
         uncertainStreak = 0
-        notify(scrolledTooFast(shift: shift, frameHeight: gray.height)
-            ? "已截取 \(document.height) px · 滚动偏快，放慢一点更稳"
-            : "已截取 \(document.height) px · 请继续缓慢向下滚动")
+        notify("已截取 \(document.height) px · 请继续缓慢向下滚动")
     }
 
-    // 单帧位移超过半屏即视为滚动偏快；重叠区随之过窄，是拼接失败的主要来源。
-    private func scrolledTooFast(shift: Int, frameHeight: Int) -> Bool {
-        shift * 2 > frameHeight
-    }
-
-    private func uncertainAdvice(frameHeight: Int) -> String {
-        guard uncertainStreak > 1 || scrolledTooFast(shift: lastShift, frameHeight: frameHeight) else {
-            return "重叠不明确：请回滚到已截位置，再缓慢向下滚动"
+    private func uncertainAdvice() -> String {
+        guard uncertainStreak > 1 else {
+            return "正在确认画面重叠，请暂缓滚动"
         }
-        return "滚动过快、重叠不足：请回滚到已截位置，放慢再继续"
+        return "暂时无法确认画面重叠：请先停住；若仍未恢复，再回滚到已截位置"
     }
 
     private func notify(_ message: String) {
@@ -117,8 +108,8 @@ final class LongCapture: NSObject, SCStreamDelegate {
     func start(region: CaptureRegion) async throws {
         let content = try await CaptureService.content()
         let config = CaptureService.configuration(display: region.display, screen: region.screen, rect: region.rect)
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 6)
-        config.queueDepth = 3
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 10)
+        config.queueDepth = 5
         let stream = SCStream(filter: CaptureService.filter(display: region.display, content: content), configuration: config, delegate: self)
         try stream.addStreamOutput(worker, type: .screen, sampleHandlerQueue: worker.queue)
         self.stream = stream

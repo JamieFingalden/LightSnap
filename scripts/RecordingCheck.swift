@@ -73,14 +73,48 @@ struct RecordingCheck {
         generator.videoComposition = composition.video
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
-        for (name, time) in [("preview-start.png", 0.05), ("preview-zoom.png", 1.1), ("preview-end.png", 2.9)] {
+        var zoomedFirstFrame: CGImage?
+        var zoomedSecondFrame: CGImage?
+        for (name, time) in [("preview-start.png", 0.05), ("preview-zoom.png", 0.8), ("preview-zoom-2.png", 2.0), ("preview-end.png", 2.9)] {
             let image = try generator.copyCGImage(at: CMTime(seconds: time, preferredTimescale: 600), actualTime: nil)
             precondition(image.width == 960 && image.height == 600, "预览必须使用选定的画布尺寸")
+            if name == "preview-zoom.png" { zoomedFirstFrame = image }
+            if name == "preview-zoom-2.png" { zoomedSecondFrame = image }
             try RecordingMedia.writePNG(image, to: root.appendingPathComponent(name))
         }
+        // 验证连续两次相近点击被拆为独立片段，仅保留第一段时第一段仍放大、第二段恢复全景。
+        let defaults = RecordingMotion.defaultZoomSegments(pointers: reopened.manifest.pointers, duration: reopened.manifest.duration)
+        precondition(defaults.count == 2, "两次独立点击应各自生成可选放大片段")
+        let onlyFirst = RecordingZoomEditor.keepingOnly(id: defaults[0].id, in: defaults)
+        reopened.manifest.zoomSegments = onlyFirst
+        try reopened.save()
+        let reloaded = try RecordingDocument.open(reopened.directory)
+        precondition(reloaded.manifest.zoomSegments == onlyFirst, "放大片段选择结果必须持久化到 recording.json")
+        let selectiveComposition = try await RecordingComposition.make(document: reloaded, style: style)
+        let selectiveGenerator = AVAssetImageGenerator(asset: selectiveComposition.asset)
+        selectiveGenerator.videoComposition = selectiveComposition.video
+        selectiveGenerator.requestedTimeToleranceBefore = .zero
+        selectiveGenerator.requestedTimeToleranceAfter = .zero
+        let keptFrame = try selectiveGenerator.copyCGImage(at: CMTime(seconds: 0.8, preferredTimescale: 600), actualTime: nil)
+        let skippedFrame = try selectiveGenerator.copyCGImage(at: CMTime(seconds: 2.0, preferredTimescale: 600), actualTime: nil)
+        var flatStyle = style
+        flatStyle.autoZoom = false
+        let flatComposition = try await RecordingComposition.make(document: reloaded, style: flatStyle)
+        let flatGenerator = AVAssetImageGenerator(asset: flatComposition.asset)
+        flatGenerator.videoComposition = flatComposition.video
+        flatGenerator.requestedTimeToleranceBefore = .zero
+        flatGenerator.requestedTimeToleranceAfter = .zero
+        let flatFirstFrame = try flatGenerator.copyCGImage(at: CMTime(seconds: 0.8, preferredTimescale: 600), actualTime: nil)
+        let flatSecondFrame = try flatGenerator.copyCGImage(at: CMTime(seconds: 2.0, preferredTimescale: 600), actualTime: nil)
+        precondition(pixelData(keptFrame) != pixelData(flatFirstFrame), "保留的第一段必须保持放大效果")
+        precondition(pixelData(skippedFrame) == pixelData(flatSecondFrame), "停用第二段后该时刻画面必须恢复为未放大全景")
+        precondition(pixelData(zoomedSecondFrame!) != pixelData(flatSecondFrame), "默认全开时第二段应处于放大状态")
+        precondition(pixelData(zoomedFirstFrame!) != pixelData(flatFirstFrame), "默认全开时第一段应处于放大状态")
+        reloaded.manifest.zoomSegments = nil
+        try reloaded.save()
         let output = root.appendingPathComponent("demo-\(UUID().uuidString.prefix(6)).mp4")
         let exporter = RecordingExporter()
-        try await exporter.export(document: reopened, style: style, to: output, gif: false) { _ in }
+        try await exporter.export(document: reloaded, style: style, to: output, gif: false) { _ in }
         let exported = AVURLAsset(url: output)
         let exportDuration = try await exported.load(.duration).seconds
         precondition(abs(exportDuration - 3) < 0.08, "导出视频必须保留末尾静止画面和声音")
@@ -117,6 +151,18 @@ struct RecordingCheck {
         precondition(motion.zoom(at: 1.2, duration: 4, amount: 1.7) > 1.5, "点击后应该自动放大")
         precondition(motion.zoom(at: 3.99, duration: 4, amount: 1.7) == 1, "成片结尾应该恢复全景")
         precondition(motion.opacity(at: 3.9, hideIdle: true) == 0, "闲置光标应淡出")
+        let disabledSegments = RecordingMotion.defaultZoomSegments(pointers: samples, duration: 4).map {
+            RecordingZoomSegment(id: $0.id, start: $0.start, end: $0.end, enabled: false)
+        }
+        let filteredMotion = RecordingMotion(pointers: samples, zoomSegments: disabledSegments)
+        precondition(filteredMotion.zoom(at: 1.2, duration: 4, amount: 1.7) == 1, "停用放大片段后不得触发缩放")
+    }
+
+    static func pixelData(_ image: CGImage) -> Data {
+        let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: image.width * 4,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return Data(bytes: context.data!, count: image.width * image.height * 4)
     }
 
     static func demoImage() -> CGImage {
