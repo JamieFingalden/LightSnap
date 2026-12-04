@@ -246,6 +246,14 @@ final class CaptureCoreTests: XCTestCase {
         let absorbed = RecordingZoomEditor.trimmed(at: 0, end: 6.0, in: mixed, duration: 10.0)
         XCTAssertEqual(absorbed.count, 2)
         XCTAssertEqual(absorbed[0].end, 4.5, accuracy: 0.001)
+
+        // 可调边界查询与裁剪规则一致
+        let enabledBounds = try XCTUnwrap(RecordingZoomEditor.allowedBounds(at: 0, in: mixed, duration: 10.0))
+        XCTAssertEqual(enabledBounds.lowerBound, 0.0, accuracy: 0.001)
+        XCTAssertEqual(enabledBounds.upperBound, 4.5, accuracy: 0.001)
+        let disabledBounds = try XCTUnwrap(RecordingZoomEditor.allowedBounds(at: 1, in: mixed, duration: 10.0))
+        XCTAssertEqual(disabledBounds.lowerBound, 2.5, accuracy: 0.001)
+        XCTAssertEqual(disabledBounds.upperBound, 4.5, accuracy: 0.001)
     }
 
     func testNearbyClicksBecomeSeparateSelectableSegments() {
