@@ -573,7 +573,8 @@ private struct RecordingTimelineView: View {
         let originX = min(max(0, centerX - visualWidth / 2), max(0, width - visualWidth))
         let drawOriginX = originX + (visualWidth - drawWidth) / 2
         let isHovered = hoveredSegmentID == segment.id
-        let showHandles = drawWidth >= 24
+        let showHandles = drawWidth >= 24 || isDragging
+        let handleWidth = min(7, max(4, drawWidth / 2))
         let midTime = (segment.start + segment.end) / 2
         let playheadInside = model.position >= segment.start && model.position <= segment.end
         let canSplitAtPlayhead = playheadInside && RecordingZoomEditor.canSplit(at: model.position, in: model.zoomSegments)
@@ -616,16 +617,20 @@ private struct RecordingTimelineView: View {
 
             if showHandles {
                 HStack(spacing: 0) {
-                    ZoomTrimHandle(emphasized: isHovered || isDragging, enabled: segment.enabled) { x in
+                    ZoomTrimHandle(width: handleWidth, emphasized: isHovered || isDragging, enabled: segment.enabled) { x in
                         updateTrim(segment: segment, edge: .leading, locationX: x, width: width)
                     } onEnd: {
                         commitTrim(segmentID: segment.id)
+                    } onCancel: {
+                        cancelTrim(segmentID: segment.id)
                     }
                     Spacer(minLength: 0)
-                    ZoomTrimHandle(emphasized: isHovered || isDragging, enabled: segment.enabled) { x in
+                    ZoomTrimHandle(width: handleWidth, emphasized: isHovered || isDragging, enabled: segment.enabled) { x in
                         updateTrim(segment: segment, edge: .trailing, locationX: x, width: width)
                     } onEnd: {
                         commitTrim(segmentID: segment.id)
+                    } onCancel: {
+                        cancelTrim(segmentID: segment.id)
                     }
                 }
             }
@@ -680,14 +685,21 @@ private struct RecordingTimelineView: View {
         dragEdit = nil
         model.trimZoomSegment(id: segmentID, start: edit.start, end: edit.end)
     }
+
+    private func cancelTrim(segmentID: UUID) {
+        if dragEdit?.id == segmentID { dragEdit = nil }
+    }
 }
 
 private struct ZoomTrimHandle: View {
+    let width: CGFloat
     let emphasized: Bool
     let enabled: Bool
     let onDrag: (CGFloat) -> Void
     let onEnd: () -> Void
+    let onCancel: () -> Void
     @State private var cursorPushed = false
+    @GestureState private var gestureActive = false
 
     var body: some View {
         ZStack {
@@ -695,12 +707,20 @@ private struct ZoomTrimHandle: View {
                 .fill(.white.opacity(emphasized ? (enabled ? 0.85 : 0.55) : (enabled ? 0.35 : 0.18)))
                 .frame(width: 2, height: 9)
         }
-        .frame(width: 7, height: 22)
+        .frame(width: width, height: 22)
         .contentShape(Rectangle())
         .onHover { setResizeCursor($0) }
-        .onDisappear { setResizeCursor(false) }
+        .onDisappear {
+            setResizeCursor(false)
+            onCancel()
+        }
+        .onChange(of: gestureActive) { wasActive, nowActive in
+            guard wasActive, !nowActive else { return }
+            DispatchQueue.main.async { onCancel() }
+        }
         .gesture(
             DragGesture(minimumDistance: 1, coordinateSpace: .named("zoomTrack"))
+                .updating($gestureActive) { _, state, _ in state = true }
                 .onChanged { value in onDrag(value.location.x) }
                 .onEnded { _ in onEnd() }
         )
