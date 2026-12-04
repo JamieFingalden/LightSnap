@@ -160,4 +160,118 @@ final class CaptureCoreTests: XCTestCase {
         let decoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
         XCTAssertEqual(try pixels(decoded), try pixels(image), "普通复制与贴图复制必须保留原始像素")
     }
+
+    func testSelectiveZoomSegmentsControlZoomIntervals() {
+        let samples = (0..<600).map { index in
+            RecordingPointer(time: Double(index) / 60, x: 0.25, y: 0.5, clicked: index == 90 || index == 420)
+        }
+        let defaults = RecordingMotion.defaultZoomSegments(pointers: samples, duration: 10)
+        XCTAssertEqual(defaults.count, 2)
+        XCTAssertEqual(defaults[0].start, 1.1, accuracy: 0.001)
+        XCTAssertEqual(defaults[0].end, 3.7, accuracy: 0.001)
+        XCTAssertEqual(defaults[1].start, 6.6, accuracy: 0.001)
+        XCTAssertEqual(defaults[1].end, 9.2, accuracy: 0.001)
+
+        let onlySecond = RecordingZoomEditor.keepingOnly(id: defaults[1].id, in: defaults)
+        XCTAssertFalse(onlySecond[0].enabled)
+        XCTAssertTrue(onlySecond[1].enabled)
+
+        let motion = RecordingMotion(pointers: samples, zoomSegments: onlySecond)
+        XCTAssertEqual(motion.zoom(at: 2.2, duration: 10, amount: 1.7), 1.0, accuracy: 0.0001, "未保留的第一段不得放大")
+        XCTAssertGreaterThan(motion.zoom(at: 7.8, duration: 10, amount: 1.7), 1.6, "保留的第二段必须正常放大")
+
+        let none = RecordingMotion(pointers: samples, zoomSegments: [])
+        XCTAssertEqual(none.zoom(at: 2.2, duration: 10, amount: 1.7), 1.0, accuracy: 0.0001, "空片段列表不得回退到自动全段放大")
+        XCTAssertEqual(none.zoom(at: 7.8, duration: 10, amount: 1.7), 1.0, accuracy: 0.0001)
+
+        let fallback = RecordingMotion(pointers: samples, zoomSegments: nil)
+        XCTAssertGreaterThan(fallback.zoom(at: 2.2, duration: 10, amount: 1.7), 1.6, "旧记录缺少片段字段时应保持默认点击放大")
+        XCTAssertGreaterThan(fallback.zoom(at: 7.8, duration: 10, amount: 1.7), 1.6)
+    }
+
+    func testZoomEditorAddSplitTrimAndSanitize() throws {
+        let initial = [
+            RecordingZoomSegment(start: 1.0, end: 5.0, enabled: true),
+            RecordingZoomSegment(start: 8.0, end: 10.0, enabled: true)
+        ]
+
+        // 空白处添加
+        let added = try XCTUnwrap(RecordingZoomEditor.makeSegment(at: 6.0, in: initial, duration: 12.0))
+        XCTAssertGreaterThanOrEqual(added.start, 5.0)
+        XCTAssertLessThanOrEqual(added.end, 8.0)
+        XCTAssertEqual(added.end - added.start, 2.6, accuracy: 0.001)
+        XCTAssertNil(RecordingZoomEditor.makeSegment(at: 3.0, in: initial, duration: 12.0), "已有片段内不可重复添加")
+
+        // 拆分长段
+        XCTAssertTrue(RecordingZoomEditor.canSplit(at: 3.0, in: initial))
+        XCTAssertFalse(RecordingZoomEditor.canSplit(at: 1.2, in: initial), "离边缘过近不可拆出过短片段")
+        let split = try XCTUnwrap(RecordingZoomEditor.split(at: 3.0, in: initial))
+        XCTAssertEqual(split.count, 3)
+        XCTAssertLessThan(split[0].end, split[1].start)
+        XCTAssertEqual(split[0].start, 1.0, accuracy: 0.001)
+        XCTAssertEqual(split[1].end, 5.0, accuracy: 0.001)
+
+        // 拖动微调边界不越过邻居或最小长度
+        let trimmedRight = RecordingZoomEditor.trimmed(at: 0, end: 9.5, in: initial, duration: 12.0)
+        XCTAssertEqual(trimmedRight[0].end, 8.0, accuracy: 0.001, "右边界不得超过下一段起点")
+        let trimmedMin = RecordingZoomEditor.trimmed(at: 0, start: 4.9, in: initial, duration: 12.0)
+        XCTAssertEqual(trimmedMin[0].end - trimmedMin[0].start, RecordingZoomEditor.minimumDuration, accuracy: 0.001)
+
+        // 异常数据清理与重叠合并
+        let messy = [
+            RecordingZoomSegment(start: 6.0, end: 14.0, enabled: true),
+            RecordingZoomSegment(start: -2.0, end: 3.0, enabled: false),
+            RecordingZoomSegment(start: 2.0, end: 7.0, enabled: true),
+            RecordingZoomSegment(start: .nan, end: 4.0, enabled: true)
+        ]
+        let cleaned = RecordingZoomEditor.sanitized(messy, duration: 10.0)
+        XCTAssertEqual(cleaned.count, 3)
+        XCTAssertEqual(cleaned[0].start, 0.0, accuracy: 0.001)
+        XCTAssertEqual(cleaned[0].end, 3.0, accuracy: 0.001)
+        XCTAssertEqual(cleaned[1].start, 3.0, accuracy: 0.001)
+        XCTAssertEqual(cleaned[1].end, 7.0, accuracy: 0.001)
+        XCTAssertEqual(cleaned[2].start, 7.0, accuracy: 0.001)
+        XCTAssertEqual(cleaned[2].end, 10.0, accuracy: 0.001)
+
+        // 启用段向右扩边可以推让或吸收紧邻的停用段，但不越过下一个启用段
+        let mixed = [
+            RecordingZoomSegment(start: 1.0, end: 2.5, enabled: true),
+            RecordingZoomSegment(start: 2.5, end: 4.5, enabled: false),
+            RecordingZoomSegment(start: 4.5, end: 7.0, enabled: true)
+        ]
+        let pushed = RecordingZoomEditor.trimmed(at: 0, end: 3.5, in: mixed, duration: 10.0)
+        XCTAssertEqual(pushed.count, 3)
+        XCTAssertEqual(pushed[0].end, 3.5, accuracy: 0.001)
+        XCTAssertEqual(pushed[1].start, 3.5, accuracy: 0.001)
+        let absorbed = RecordingZoomEditor.trimmed(at: 0, end: 6.0, in: mixed, duration: 10.0)
+        XCTAssertEqual(absorbed.count, 2)
+        XCTAssertEqual(absorbed[0].end, 4.5, accuracy: 0.001)
+    }
+
+    func testNearbyClicksBecomeSeparateSelectableSegments() {
+        // 点击时刻：2.0s、2.25s（双击）、3.5s、5.0s（均在 2.6s 内，但后两次为独立点击）
+        let clickIndices: Set<Int> = [120, 135, 210, 300]
+        let samples = (0..<600).map { index in
+            RecordingPointer(time: Double(index) / 60, x: 0.3, y: 0.4, clicked: clickIndices.contains(index))
+        }
+        let segments = RecordingMotion.defaultZoomSegments(pointers: samples, duration: 10.0)
+        XCTAssertEqual(segments.count, 3, "连续独立点击必须拆成各自可选片段，仅双击合并为同一段")
+        XCTAssertEqual(segments[0].start, 1.6, accuracy: 0.01)
+        XCTAssertEqual(segments[0].end, 3.1, accuracy: 0.01)
+        XCTAssertEqual(segments[1].start, 3.1, accuracy: 0.01)
+        XCTAssertEqual(segments[1].end, 4.6, accuracy: 0.01)
+        XCTAssertEqual(segments[2].start, 4.6, accuracy: 0.01)
+        XCTAssertEqual(segments[2].end, 7.2, accuracy: 0.01)
+
+        // 全选时相邻片段无缝衔接，边界处不会回落到 1.0
+        let allEnabled = RecordingMotion(pointers: samples, zoomSegments: segments)
+        XCTAssertEqual(allEnabled.zoom(at: 3.1, duration: 10.0, amount: 1.7), 1.7, accuracy: 0.001)
+
+        // 仅保留第一段时，第一段正常达到满倍放大，后续点击完全不放大
+        let onlyFirst = RecordingZoomEditor.keepingOnly(id: segments[0].id, in: segments)
+        let filtered = RecordingMotion(pointers: samples, zoomSegments: onlyFirst)
+        XCTAssertEqual(filtered.zoom(at: 2.3, duration: 10.0, amount: 1.7), 1.7, accuracy: 0.01)
+        XCTAssertEqual(filtered.zoom(at: 3.5, duration: 10.0, amount: 1.7), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(filtered.zoom(at: 5.2, duration: 10.0, amount: 1.7), 1.0, accuracy: 0.0001)
+    }
 }

@@ -64,7 +64,148 @@ public struct RecordingShortcut: Codable, Sendable {
     public init(time: Double, label: String) { self.time = time; self.label = label }
 }
 
+public struct RecordingZoomSegment: Codable, Equatable, Identifiable, Sendable {
+    public var id: UUID
+    public var start: Double
+    public var end: Double
+    public var enabled: Bool
+
+    public init(id: UUID = UUID(), start: Double, end: Double, enabled: Bool = true) {
+        self.id = id
+        self.start = start
+        self.end = end
+        self.enabled = enabled
+    }
+}
+
+public enum RecordingZoomEditor {
+    public static let minimumDuration = 0.6
+    public static let splitGap = 0.08
+
+    public static func sanitized(_ segments: [RecordingZoomSegment], duration: Double) -> [RecordingZoomSegment] {
+        guard duration.isFinite, duration > 0 else { return [] }
+        let sorted = segments
+            .filter { $0.start.isFinite && $0.end.isFinite }
+            .compactMap { segment -> RecordingZoomSegment? in
+                let start = min(duration, max(0, segment.start))
+                let end = min(duration, max(0, segment.end))
+                guard end - start >= 0.05 else { return nil }
+                return RecordingZoomSegment(id: segment.id, start: start, end: end, enabled: segment.enabled)
+            }
+            .sorted { $0.start < $1.start }
+        var result: [RecordingZoomSegment] = []
+        for var segment in sorted {
+            if let previous = result.last, segment.start < previous.end {
+                segment.start = previous.end
+            }
+            if segment.end - segment.start >= 0.05 {
+                result.append(segment)
+            }
+        }
+        return result
+    }
+
+    public static func segmentIndex(at time: Double, in segments: [RecordingZoomSegment]) -> Int? {
+        guard time.isFinite else { return nil }
+        return segments.firstIndex { time >= $0.start && time <= $0.end }
+    }
+
+    public static func makeSegment(at time: Double, in segments: [RecordingZoomSegment], duration: Double) -> RecordingZoomSegment? {
+        guard duration.isFinite, duration > 0, time.isFinite else { return nil }
+        let clampedTime = min(duration, max(0, time))
+        guard segmentIndex(at: clampedTime, in: segments) == nil else { return nil }
+        let prevEnd = segments.last { $0.end <= clampedTime }?.end ?? 0
+        let nextStart = segments.first { $0.start >= clampedTime }?.start ?? duration
+        let available = nextStart - prevEnd
+        let minLength = min(minimumDuration, duration)
+        guard available >= minLength - 0.0001 else { return nil }
+        let targetLength = min(available, RecordingMotion.defaultLeadIn + RecordingMotion.defaultTailOut)
+        var start = clampedTime - RecordingMotion.defaultLeadIn
+        var end = start + targetLength
+        if start < prevEnd {
+            start = prevEnd
+            end = min(nextStart, start + targetLength)
+        }
+        if end > nextStart {
+            end = nextStart
+            start = max(prevEnd, end - targetLength)
+        }
+        guard end - start >= minLength - 0.0001 else { return nil }
+        return RecordingZoomSegment(start: start, end: end, enabled: true)
+    }
+
+    public static func inserting(_ segment: RecordingZoomSegment, into segments: [RecordingZoomSegment]) -> [RecordingZoomSegment] {
+        (segments + [segment]).sorted { $0.start < $1.start }
+    }
+
+    public static func canSplit(at time: Double, in segments: [RecordingZoomSegment]) -> Bool {
+        guard let index = segmentIndex(at: time, in: segments) else { return false }
+        let segment = segments[index]
+        let halfGap = splitGap / 2
+        return (time - halfGap) - segment.start >= minimumDuration && segment.end - (time + halfGap) >= minimumDuration
+    }
+
+    public static func split(at time: Double, in segments: [RecordingZoomSegment]) -> [RecordingZoomSegment]? {
+        guard canSplit(at: time, in: segments), let index = segmentIndex(at: time, in: segments) else { return nil }
+        let segment = segments[index]
+        let halfGap = splitGap / 2
+        let first = RecordingZoomSegment(id: segment.id, start: segment.start, end: time - halfGap, enabled: segment.enabled)
+        let second = RecordingZoomSegment(start: time + halfGap, end: segment.end, enabled: segment.enabled)
+        var updated = segments
+        updated.replaceSubrange(index...index, with: [first, second])
+        return updated
+    }
+
+    public static func trimmed(at index: Int, start: Double? = nil, end: Double? = nil, in segments: [RecordingZoomSegment], duration: Double) -> [RecordingZoomSegment] {
+        guard segments.indices.contains(index), duration.isFinite, duration > 0 else { return segments }
+        var updated = segments
+        var segment = updated[index]
+        let minBound: Double
+        let maxBound: Double
+        if segment.enabled {
+            minBound = updated[..<index].last(where: \.enabled)?.end ?? 0
+            maxBound = updated[(index + 1)...].first(where: \.enabled)?.start ?? duration
+        } else {
+            minBound = index > 0 ? updated[index - 1].end : 0
+            maxBound = index + 1 < updated.count ? updated[index + 1].start : duration
+        }
+        let minLength = min(minimumDuration, min(segment.end - segment.start, maxBound - minBound))
+        if let start, start.isFinite {
+            segment.start = min(segment.end - minLength, max(minBound, start))
+        }
+        if let end, end.isFinite {
+            segment.end = max(segment.start + minLength, min(maxBound, end))
+        }
+        updated[index] = segment
+        guard segment.enabled else { return updated }
+        // 启用段向两侧扩边时，裁让或吸收路径上已跳过的片段，避免被停用段卡住无法拉长。
+        var cleaned: [RecordingZoomSegment] = []
+        for (itemIndex, var item) in updated.enumerated() {
+            if itemIndex == index { cleaned.append(item); continue }
+            if !item.enabled {
+                if item.end > segment.start && item.start < segment.start {
+                    item.end = segment.start
+                } else if item.start < segment.end && item.end > segment.end {
+                    item.start = segment.end
+                } else if item.start >= segment.start && item.end <= segment.end {
+                    continue
+                }
+                if item.end - item.start < 0.05 { continue }
+            }
+            cleaned.append(item)
+        }
+        return cleaned
+    }
+
+    public static func keepingOnly(id: UUID, in segments: [RecordingZoomSegment]) -> [RecordingZoomSegment] {
+        segments.map { RecordingZoomSegment(id: $0.id, start: $0.start, end: $0.end, enabled: $0.id == id) }
+    }
+}
+
 public struct RecordingMotion: Sendable {
+    public static let defaultLeadIn = 0.4
+    public static let defaultTailOut = 2.2
+
     private let pointers: [RecordingPointer]
     private let smoothed: [RecordingPointer]
     private let focus: [RecordingPointer]
@@ -72,22 +213,20 @@ public struct RecordingMotion: Sendable {
     private let clicks: [RecordingPointer]
     private let zooms: [ClosedRange<Double>]
 
-    public init(pointers: [RecordingPointer]) {
+    public var clickTimes: [Double] { clicks.map(\.time) }
+
+    public init(pointers: [RecordingPointer], zoomSegments: [RecordingZoomSegment]? = nil) {
         let samples = pointers.filter { $0.time.isFinite && $0.x.isFinite && $0.y.isFinite && $0.time >= 0 }
             .sorted { $0.time < $1.time }
         self.pointers = samples
         smoothed = Self.smooth(samples, response: 0.045)
         focus = Self.smooth(samples, response: 0.22)
         clicks = samples.filter { $0.clicked && $0.visible }
-        var intervals: [ClosedRange<Double>] = []
-        for click in clicks {
-            let start = max(0, click.time - 0.4)
-            let end = click.time + 2.2
-            if let previous = intervals.last, start <= previous.upperBound {
-                intervals[intervals.count - 1] = previous.lowerBound...end
-            } else { intervals.append(start...end) }
+        if let zoomSegments {
+            zooms = Self.activeIntervals(from: zoomSegments)
+        } else {
+            zooms = Self.clickIntervals(from: clicks, duration: nil)
         }
-        zooms = intervals
         var moves: [Double] = []
         var lastMove = 0.0
         var previous: RecordingPointer?
@@ -101,6 +240,62 @@ public struct RecordingMotion: Sendable {
             previous = sample
         }
         lastMoves = moves
+    }
+
+    public static func defaultZoomSegments(pointers: [RecordingPointer], duration: Double? = nil) -> [RecordingZoomSegment] {
+        let samples = pointers.filter { $0.time.isFinite && $0.x.isFinite && $0.y.isFinite && $0.time >= 0 }
+            .sorted { $0.time < $1.time }
+        let clicks = samples.filter { $0.clicked && $0.visible }
+        let limit = (duration != nil && duration!.isFinite && duration! > 0) ? duration! : Double.infinity
+        var intervals: [ClosedRange<Double>] = []
+        for click in clicks {
+            let start = min(limit, max(0, click.time - defaultLeadIn))
+            let end = min(limit, click.time + defaultTailOut)
+            guard end > start else { continue }
+            if let previous = intervals.last, start < previous.upperBound {
+                if start - previous.lowerBound >= RecordingZoomEditor.minimumDuration,
+                   end - start >= RecordingZoomEditor.minimumDuration {
+                    // 每次独立点击拆成单独片段，方便逐段保留或跳过；相邻两段都启用时渲染阶段仍无缝衔接。
+                    intervals[intervals.count - 1] = previous.lowerBound...start
+                    intervals.append(start...end)
+                } else {
+                    // 极短间隔（如双击或片尾残段）合并为同一次动作。
+                    intervals[intervals.count - 1] = previous.lowerBound...max(previous.upperBound, end)
+                }
+            } else { intervals.append(start...end) }
+        }
+        return intervals.map { RecordingZoomSegment(start: $0.lowerBound, end: $0.upperBound, enabled: true) }
+    }
+
+    private static func clickIntervals(from clicks: [RecordingPointer], duration: Double?) -> [ClosedRange<Double>] {
+        let limit = (duration != nil && duration!.isFinite && duration! > 0) ? duration! : Double.infinity
+        var intervals: [ClosedRange<Double>] = []
+        for click in clicks {
+            let start = min(limit, max(0, click.time - defaultLeadIn))
+            let end = min(limit, click.time + defaultTailOut)
+            guard end > start else { continue }
+            if let previous = intervals.last, start <= previous.upperBound {
+                intervals[intervals.count - 1] = previous.lowerBound...max(previous.upperBound, end)
+            } else { intervals.append(start...end) }
+        }
+        return intervals
+    }
+
+    private static func activeIntervals(from segments: [RecordingZoomSegment]) -> [ClosedRange<Double>] {
+        let valid = segments
+            .filter { $0.enabled && $0.start.isFinite && $0.end.isFinite }
+            .compactMap { segment -> ClosedRange<Double>? in
+                let start = max(0, segment.start)
+                return segment.end > start ? start...segment.end : nil
+            }
+            .sorted { $0.lowerBound < $1.lowerBound }
+        var merged: [ClosedRange<Double>] = []
+        for interval in valid {
+            if let previous = merged.last, interval.lowerBound <= previous.upperBound {
+                merged[merged.count - 1] = previous.lowerBound...max(previous.upperBound, interval.upperBound)
+            } else { merged.append(interval) }
+        }
+        return merged
     }
 
     public func pointer(at time: Double, smooth: Bool) -> RecordingPointer? {
@@ -117,8 +312,12 @@ public struct RecordingMotion: Sendable {
         let index = upperBound(zooms.count) { zooms[$0].lowerBound <= time } - 1
         guard index >= 0, time <= zooms[index].upperBound else { return 1 }
         let interval = zooms[index]
-        let strength = min(Self.ease((time - interval.lowerBound) / 0.65),
-                           Self.ease((min(interval.upperBound, duration) - time) / 0.8))
+        let end = min(interval.upperBound, duration)
+        let span = max(0.001, end - interval.lowerBound)
+        let easeIn = min(0.65, span * 0.42)
+        let easeOut = min(0.8, span * 0.48)
+        let strength = min(Self.ease((time - interval.lowerBound) / easeIn),
+                           Self.ease((end - time) / easeOut))
         return 1 + (max(1, amount) - 1) * strength
     }
 

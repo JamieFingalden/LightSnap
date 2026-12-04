@@ -11,7 +11,7 @@ struct RecordingComposition {
     let audio: AVMutableAudioMix
     let duration: Double
 
-    static func make(document: RecordingDocument, style: RecordingStyle) async throws -> RecordingComposition {
+    static func make(document: RecordingDocument, style: RecordingStyle, zoomSegments: [RecordingZoomSegment]? = nil) async throws -> RecordingComposition {
         let source = AVURLAsset(url: document.movieURL)
         guard let screen = try await source.loadTracks(withMediaType: .video).first else { throw CaptureError.message("原片中没有可播放的视频。") }
         let sourceDuration = try await source.load(.duration)
@@ -56,7 +56,7 @@ struct RecordingComposition {
         video.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2
         video.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
         video.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
-        video.instructions = [RecordingInstruction(range: range, cameraID: cameraID, renderer: RecordingRenderer(document: document, style: style, size: video.renderSize))]
+        video.instructions = [RecordingInstruction(range: range, cameraID: cameraID, renderer: RecordingRenderer(document: document, style: style, zoomSegments: zoomSegments, size: video.renderSize))]
         return RecordingComposition(asset: asset, video: video, audio: audio, duration: duration)
     }
 
@@ -129,10 +129,10 @@ final class RecordingRenderer: @unchecked Sendable {
     private let badges: [String: CIImage]
     private let unit: CGFloat
 
-    init(document: RecordingDocument, style: RecordingStyle, size: CGSize) {
+    init(document: RecordingDocument, style: RecordingStyle, zoomSegments: [RecordingZoomSegment]? = nil, size: CGSize) {
         manifest = document.manifest
         self.style = style
-        motion = RecordingMotion(pointers: manifest.pointers)
+        motion = RecordingMotion(pointers: manifest.pointers, zoomSegments: zoomSegments ?? manifest.zoomSegments)
         canvas = CGRect(origin: .zero, size: size)
         unit = min(size.width, size.height) / 1080
         let available = canvas.insetBy(dx: min(size.width, size.height) * min(0.22, max(0, style.padding)),
@@ -338,7 +338,7 @@ final class RecordingExporter {
 
     func cancel() { cancelled = true; session?.cancelExport(); gifTask?.cancel() }
 
-    func export(document: RecordingDocument, style: RecordingStyle, to url: URL, gif: Bool, progress: @escaping @MainActor (Double) -> Void) async throws {
+    func export(document: RecordingDocument, style: RecordingStyle, zoomSegments: [RecordingZoomSegment]? = nil, to url: URL, gif: Bool, progress: @escaping @MainActor (Double) -> Void) async throws {
         cancelled = false
         let temporary = url.deletingLastPathComponent().appendingPathComponent(".lightsnap-\(UUID().uuidString).\(gif ? "gif" : "mp4")")
         defer {
@@ -354,7 +354,7 @@ final class RecordingExporter {
             outputStyle.longEdge = 960
             outputStyle.frameRate = 15
         }
-        let composition = try await RecordingComposition.make(document: document, style: outputStyle)
+        let composition = try await RecordingComposition.make(document: document, style: outputStyle, zoomSegments: zoomSegments)
         guard !cancelled else { throw CancellationError() }
         if gif {
             let task = Task.detached(priority: .userInitiated) {
