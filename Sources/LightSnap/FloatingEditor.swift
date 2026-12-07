@@ -39,6 +39,7 @@ final class EditorWindow: NSWindowController, NSWindowDelegate {
         let window = CaptureOverlayWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
         super.init(window: window)
         window.cancelAction = { [weak self] in self?.dismiss() }
+        window.shortcutAction = { [weak canvas] event in canvas?.handleShortcut(with: event) == true }
         window.title = "轻截 · 截图标注"
         window.level = .screenSaver
         window.isOpaque = false
@@ -54,6 +55,7 @@ final class EditorWindow: NSWindowController, NSWindowDelegate {
         window.contentView = backdrop
         buildTools()
         setupCanvas()
+        window.initialFirstResponder = canvas
         if let region { backdrop.selection = region.rect }
         else {
             let width = min(CGFloat(document.width) / screen.backingScaleFactor, screen.frame.width - 180)

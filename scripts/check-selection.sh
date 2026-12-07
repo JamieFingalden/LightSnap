@@ -281,14 +281,37 @@ struct SelectionCheck {
 
         if !NSScreen.screens.isEmpty {
             let editor = EditorWindow(document: document)
-            let editorBackdrop = editor.window!.contentView as! EditorBackdrop
+            let editorWindow = editor.window!
+            let editorBackdrop = editorWindow.contentView as! EditorBackdrop
             let editorCanvas = editorBackdrop.subviews.compactMap { $0 as? NSScrollView }.first!.documentView as! AnnotationCanvas
             let buttons = editorBackdrop.subviews.compactMap { $0 as? ToolStrip }.flatMap { $0.subviews.compactMap { $0 as? ToolButton } }
             precondition(editorCanvas.tool == 0 && buttons.first { $0.tag == 0 && $0.toolTip == "移动选区与选择标注" }!.chosen,
                          "实际编辑器与工具栏的默认工具必须一致")
+            precondition(editorWindow.initialFirstResponder === editorCanvas && editorWindow.makeFirstResponder(editorCanvas),
+                         "标注窗口应将键盘焦点交给画布")
+            var shortcutActions: [String] = []
+            editorCanvas.copyAction = { shortcutActions.append("c") }
+            editorCanvas.pinAction = { shortcutActions.append("t") }
+            func command(_ key: String, code: UInt16) -> NSEvent {
+                NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+                                 windowNumber: editorWindow.windowNumber, context: nil,
+                                 characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: code)!
+            }
+            precondition(editorWindow.performKeyEquivalent(with: command("c", code: 8)))
+            precondition(editorWindow.performKeyEquivalent(with: command("t", code: 17)))
+            editorWindow.sendEvent(command("中", code: 8))
+            editorWindow.sendEvent(command("文", code: 17))
+            precondition(shortcutActions == ["c", "t", "c", "t"], "⌘C 和 ⌘T 应各触发一次，即使输入源返回非拉丁字符")
             let textButton = buttons.first { $0.toolTip == "文字" }!
             textButton.performClick(nil)
             precondition(editorCanvas.tool == 5 && textButton.chosen, "实际工具栏必须能选择文字工具")
+            editorCanvas.mouseDown(with: mouse(.leftMouseDown, textPoint, in: editorCanvas))
+            editorCanvas.mouseUp(with: mouse(.leftMouseUp, textPoint, in: editorCanvas))
+            precondition(editorCanvas.isEditingText, "文字工具应进入输入状态")
+            editorWindow.sendEvent(command("c", code: 8))
+            precondition(shortcutActions == ["c", "t", "c", "t"], "文字输入时 ⌘C 应交给文字编辑器")
+            editorWindow.sendEvent(command("\r", code: 36))
+            precondition(!editorCanvas.isEditingText, "⌘回车应完成文字输入")
             var dismissed = false
             editor.onClose = { dismissed = true }
             let rightClick = NSEvent.mouseEvent(with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0,

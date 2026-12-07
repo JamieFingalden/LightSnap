@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import CaptureCore
 
 @MainActor
@@ -218,14 +219,6 @@ final class AnnotationCanvas: NSView, NSTextViewDelegate {
         editor.layer?.borderWidth = 1
         editor.setAccessibilityLabel("文字标注，Command 加回车完成输入")
         editor.finish = { [weak self] in self?.finishTextEditing() }
-        editor.action = { [weak self] key in
-            switch key {
-            case "s": self?.saveAction?()
-            case "t": self?.pinAction?()
-            case "w": self?.closeAction?()
-            default: break
-            }
-        }
         addSubview(editor)
         resizeTextEditor()
         window?.makeFirstResponder(editor)
@@ -279,22 +272,26 @@ final class AnnotationCanvas: NSView, NSTextViewDelegate {
 
     func undoEdit() { finishTextEditing(); history.undo() }
     func redoEdit() { finishTextEditing(); history.redo() }
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if let textEditor { return textEditor.performKeyEquivalent(with: event) }
-        if event.modifierFlags.contains(.command) {
-            switch event.charactersIgnoringModifiers?.lowercased() {
-            case "c": copyAction?(); return true
-            case "s": saveAction?(); return true
-            case "t": pinAction?(); return true
-            case "w": closeAction?(); return true
-            case "z":
-                guard !isExporting else { return true }
-                if event.modifierFlags.contains(.shift) { redoEdit() } else { undoEdit() }
-                return true
-            default: break
-            }
+    func handleShortcut(with event: NSEvent) -> Bool {
+        guard event.modifierFlags.contains(.command) else { return false }
+        if isEditingText, [kVK_Return, kVK_ANSI_KeypadEnter].contains(Int(event.keyCode)) {
+            finishTextEditing()
+            return true
         }
-        return super.performKeyEquivalent(with: event)
+        guard let key = event.annotationShortcutKey else { return false }
+        let redo = event.modifierFlags.contains(.shift)
+        if textEditor?.handleShortcut(key, redo: redo) == true { return true }
+        switch key {
+        case "c": copyAction?()
+        case "s": saveAction?()
+        case "t": pinAction?()
+        case "w": closeAction?()
+        case "z":
+            guard !isExporting else { return true }
+            if redo { redoEdit() } else { undoEdit() }
+        default: return false
+        }
+        return true
     }
     override func keyDown(with event: NSEvent) {
         guard !isExporting else { return }
@@ -313,7 +310,6 @@ final class AnnotationCanvas: NSView, NSTextViewDelegate {
 
 private final class AnnotationTextView: NSTextView {
     var finish: (() -> Void)?
-    var action: ((String) -> Void)?
     private let textHistory = UndoManager()
     override var undoManager: UndoManager? { textHistory }
 
@@ -323,21 +319,30 @@ private final class AnnotationTextView: NSTextView {
         return resigned
     }
 
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.modifierFlags.contains(.command), let key = event.charactersIgnoringModifiers?.lowercased() {
-            if event.keyCode == 36 || event.keyCode == 76 { finish?(); return true }
-            if ["s", "t", "w"].contains(key) { action?(key); return true }
-            switch key {
-            case "c": copy(nil); return true
-            case "x": cut(nil); return true
-            case "v": pasteAsPlainText(nil); return true
-            case "a": selectAll(nil); return true
-            case "z":
-                if event.modifierFlags.contains(.shift) { textHistory.redo() } else { textHistory.undo() }
-                return true
-            default: break
-            }
+    func handleShortcut(_ key: String, redo: Bool) -> Bool {
+        switch key {
+        case "c": copy(nil)
+        case "x": cut(nil)
+        case "v": pasteAsPlainText(nil)
+        case "a": selectAll(nil)
+        case "z": if redo { textHistory.redo() } else { textHistory.undo() }
+        default: return false
         }
-        return super.performKeyEquivalent(with: event)
+        return true
+    }
+}
+
+private extension NSEvent {
+    static let annotationShortcutKeys = [
+        kVK_ANSI_A: "a", kVK_ANSI_C: "c", kVK_ANSI_S: "s", kVK_ANSI_T: "t", kVK_ANSI_V: "v",
+        kVK_ANSI_W: "w", kVK_ANSI_X: "x", kVK_ANSI_Z: "z"
+    ]
+
+    var annotationShortcutKey: String? {
+        // 优先采用键盘布局给出的字符；输入源只返回非 ASCII 字符时，再取 ANSI 键位。
+        for value in [charactersIgnoringModifiers, characters] {
+            if let value, value.utf8.count == 1 { return value.lowercased() }
+        }
+        return Self.annotationShortcutKeys[Int(keyCode)]
     }
 }

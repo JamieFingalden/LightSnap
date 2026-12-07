@@ -89,6 +89,7 @@ enum CaptureService {
 
 final class CaptureOverlayWindow: NSPanel {
     var cancelAction: (() -> Void)?
+    var shortcutAction: ((NSEvent) -> Bool)?
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
@@ -96,6 +97,11 @@ final class CaptureOverlayWindow: NSPanel {
         // 截图与贴图只接收键盘焦点，不激活轻截，避免让原应用退到后台或切换桌面。
         super.init(contentRect: contentRect, styleMask: style.union(.nonactivatingPanel), backing: backingStoreType, defer: flag)
         hidesOnDeactivate = false
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if attachedSheet == nil, shortcutAction?(event) == true { return true }
+        return super.performKeyEquivalent(with: event)
     }
 
     override func sendEvent(_ event: NSEvent) {
@@ -106,6 +112,8 @@ final class CaptureOverlayWindow: NSPanel {
             cancelAction()
             return
         }
+        // 非激活浮层也可能直接收到按键事件，在交给视图前使用同一套快捷键分发。
+        if event.type == .keyDown, attachedSheet == nil, shortcutAction?(event) == true { return }
         super.sendEvent(event)
     }
 }
