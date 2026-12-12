@@ -2,7 +2,7 @@
 
 轻截是一款 macOS 菜单栏工具，支持截图标注、桌面贴图、滚动长截图和录屏。录制后可以挑选要放大的点击，调整画面，再导出 MP4 或 GIF。
 
-**[下载最新版](https://github.com/JamieFingalden/LightSnap/releases/latest)** · **[观看完整演示（1 分 33 秒 · MP4）](docs/demos/lightsnap-tour.mp4?raw=true)** · Apple Silicon · macOS 14 或更新版本
+**[下载最新版](https://github.com/JamieFingalden/LightSnap/releases/latest)** · Apple Silicon · macOS 14 或更新版本
 
 ## 截图即标注
 
