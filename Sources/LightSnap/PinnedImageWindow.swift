@@ -6,9 +6,11 @@ import CaptureCore
 final class PinnedImageWindow: NSWindowController, NSWindowDelegate {
     private let image: CGImage
     private let imageSize: CGSize
+    private let isLongImage: Bool
     private let scroll = NSScrollView()
     private var magnification: CGFloat = 1
     private var lastGesture: TimeInterval = -1
+    private var pinchScale: CGFloat?
     private var copying = false
     var onClose: (() -> Void)?
 
@@ -17,6 +19,8 @@ final class PinnedImageWindow: NSWindowController, NSWindowDelegate {
         let width = max(1, frame.width - 2)
         imageSize = CGSize(width: width, height: CGFloat(image.height) * width / CGFloat(image.width))
         let window = CaptureOverlayWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        // 按原始尺寸判断，避免普通贴图放大到屏幕边缘后无法用同一手势缩回来。
+        isLongImage = imageSize.height + 2 > (window.screen?.visibleFrame.height ?? frame.height)
         super.init(window: window)
         window.title = "轻截 · 贴图"
         window.level = .floating
@@ -46,14 +50,19 @@ final class PinnedImageWindow: NSWindowController, NSWindowDelegate {
         imageView.image = NSImage(cgImage: image, size: imageView.bounds.size)
         imageView.imageScaling = .scaleProportionallyUpOrDown
         imageView.imageAlignment = .alignTopLeft
-        imageView.toolTip = "拖动移动 · 双击关闭 · 右键打开菜单 · 滚轮、捏合或 ⌘+ / ⌘− 缩放 · ⌘0 恢复 · 双指滚动查看长图"
+        let scrolling = isLongImage ? "双指滚动查看长图 · ⌘滚动缩放" : "双指上下滑动缩放 · ⌥滚动查看细节"
+        imageView.toolTip = "拖动移动 · 双击关闭 · \(scrolling) · 捏合或滚轮缩放 · ⌘0 恢复"
         imageView.setAccessibilityLabel("贴图预览")
         imageView.copyAction = { [weak self] in self?.copyImage() }
         imageView.closeAction = { [weak self] in self?.close() }
         imageView.zoomAction = { [weak self] factor in self?.zoom(by: factor) }
         imageView.resetAction = { [weak self] in self?.resetZoom() }
-        imageView.magnifyAction = { [weak self] event in self?.handleMagnify(event) }
-        imageView.scrollAction = { [weak self] event in self?.zoom(scrolling: event) ?? false }
+        window.gestureAction = { [weak self] event in
+            guard let self else { return false }
+            if event.type == .scrollWheel { return self.zoom(scrolling: event) }
+            self.handleMagnify(event)
+            return true
+        }
         scroll.documentView = imageView
 
         let menu = NSMenu()
@@ -82,17 +91,24 @@ final class PinnedImageWindow: NSWindowController, NSWindowDelegate {
 
     /// 捏合事件可能同时由 AppKit 分发和事件 tap 转发送达，按时间戳去重。
     func handleMagnify(_ event: NSEvent) {
-        guard event.timestamp != lastGesture else { return }
-        lastGesture = event.timestamp
-        zoom(by: 1 + event.magnification)
+        if event.timestamp > 0 {
+            guard event.timestamp > lastGesture else { return }
+            lastGesture = event.timestamp
+        }
+        if event.phase == .began { pinchScale = magnification }
+        let startScale = pinchScale ?? magnification
+        if event.phase == .cancelled || event.phase == .ended { pinchScale = nil }
+        guard event.phase != .cancelled, event.magnification != 0 else { return }
+        // 同一次捏合的增量以起始倍率为基准，避免连续相乘导致放大再缩小后尺寸漂移。
+        setZoom(magnification + startScale * event.magnification)
     }
 
-    /// 鼠标滚轮直接缩放；触控板和 Magic Mouse 的双指滚动保留给长图，按住 ⌘ 时缩放。鼠标按住 ⌥ 改为滚动长图。
+    /// 普通贴图直接滑动缩放，长图保留双指浏览。⌘ 强制缩放，⌥ 强制滚动。
     /// 返回 false 表示交给滚动视图处理。
     private func zoom(scrolling event: NSEvent) -> Bool {
         let wheel = !event.hasPreciseScrollingDeltas
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard flags.contains(.command) || (wheel && !flags.contains(.option)) else { return false }
+        guard flags.contains(.command) || (!flags.contains(.option) && (wheel || !isLongImage)) else { return false }
         guard event.momentumPhase.isEmpty, event.scrollingDeltaY != 0 else { return true }
         // 统一按设备方向：向前推滚轮或双指向上为放大，不受「自然滚动」设置影响。
         let delta = event.isDirectionInvertedFromDevice ? -event.scrollingDeltaY : event.scrollingDeltaY
@@ -101,7 +117,11 @@ final class PinnedImageWindow: NSWindowController, NSWindowDelegate {
     }
 
     private func zoom(by factor: CGFloat) {
-        let target = min(5, max(0.1, magnification * factor))
+        setZoom(magnification * factor)
+    }
+
+    private func setZoom(_ scale: CGFloat) {
+        let target = min(5, max(0.1, scale))
         guard target != magnification else { return }
         magnification = target
         fitWindowToImage(anchor: zoomAnchor())
@@ -173,13 +193,13 @@ final class PinnedImageWindow: NSWindowController, NSWindowDelegate {
     }
 }
 
-/// macOS 只把触控板捏合发给前台应用，而贴图是不激活轻截的面板，捏合手势不会送到贴图。
-/// 在已授予辅助功能（或输入监控）权限时，用只读事件 tap 观察手势，把落在贴图上的捏合转发给对应窗口；
-/// 没有权限时系统会抹掉手势数据，安装没有意义，这里也不主动弹出授权请求。
+/// 非激活面板收到的捏合可能带有其他窗口的编号，在窗口分发前按光标位置路由。
+/// 轻截在后台时，另用已授权的只读事件监听接收捏合。
 @MainActor
 enum PinGestureTap {
     private struct Entry { weak var pin: PinnedImageWindow? }
     private static var pins: [Entry] = []
+    private static var localMonitor: Any?
     private static var tap: CFMachPort?
     private static var source: CFRunLoopSource?
 
@@ -188,6 +208,11 @@ enum PinGestureTap {
     static func register(_ pin: PinnedImageWindow) {
         pins.removeAll { $0.pin == nil || $0.pin === pin }
         pins.append(Entry(pin: pin))
+        if localMonitor == nil {
+            localMonitor = NSEvent.addLocalMonitorForEvents(matching: .magnify) { event in
+                route(event) ? nil : event
+            }
+        }
         install()
     }
 
@@ -221,6 +246,8 @@ enum PinGestureTap {
     }
 
     private static func remove() {
+        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+        localMonitor = nil
         guard let port = tap else { return }
         CGEvent.tapEnable(tap: port, enable: false)
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
@@ -229,11 +256,14 @@ enum PinGestureTap {
         source = nil
     }
 
-    static func route(_ event: NSEvent) {
-        // 手势发生在光标位置。系统的窗口命中会被 Dock 等全屏透明窗口干扰，这里只在贴图之间按层序取最上面一张。
-        let location = NSEvent.mouseLocation
+    @discardableResult
+    private static func route(_ event: NSEvent) -> Bool {
+        // 用事件发生时的屏幕坐标，避免分发期间移动光标导致命中另一张贴图。
+        let location = event.cgEvent?.unflippedLocation ?? NSEvent.mouseLocation
         let hit = pins.compactMap(\.pin).filter { $0.window?.isVisible == true && $0.window?.frame.contains(location) == true }
-        hit.min { ($0.window?.orderedIndex ?? .max) < ($1.window?.orderedIndex ?? .max) }?.handleMagnify(event)
+        guard let pin = hit.min(by: { ($0.window?.orderedIndex ?? .max) < ($1.window?.orderedIndex ?? .max) }) else { return false }
+        pin.handleMagnify(event)
+        return true
     }
 }
 
@@ -242,22 +272,19 @@ private final class PinnedImageView: NSImageView {
     var closeAction: (() -> Void)?
     var zoomAction: ((CGFloat) -> Void)?
     var resetAction: (() -> Void)?
-    var magnifyAction: ((NSEvent) -> Void)?
-    var scrollAction: ((NSEvent) -> Bool)?
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         PinGestureTap.install()
-        if event.clickCount == 2 { closeAction?() }
-        else { window?.performDrag(with: event) }
-    }
-
-    override func magnify(with event: NSEvent) { magnifyAction?(event) }
-
-    override func scrollWheel(with event: NSEvent) {
-        if scrollAction?(event) != true { super.scrollWheel(with: event) }
+        if event.clickCount == 2 {
+            closeAction?()
+            return
+        }
+        // 无法监听后台捏合时，单击后由前台窗口直接接收手势。
+        if !PinGestureTap.isActive && !NSApp.isActive { NSApp.activate() }
+        window?.performDrag(with: event)
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {

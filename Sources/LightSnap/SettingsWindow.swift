@@ -80,7 +80,7 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
     private func refreshSelectionStatus() {
         selectionStatus.stringValue = AXIsProcessTrusted()
             ? "智能选区：已允许识别窗口内控件。截图时悬停定位、单击选中，拖动可手动框选。贴图可用触控板捏合缩放。"
-            : "智能选区：窗口定位已可用。允许辅助功能后，还可识别按钮、列表和内容区域，贴图也能响应触控板捏合缩放。"
+            : "智能选区：窗口定位已可用。单击贴图后可捏合缩放。允许辅助功能后，还可识别窗口内控件和在后台捏合贴图。"
     }
     @objc private func openAccessibilitySettings() {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary

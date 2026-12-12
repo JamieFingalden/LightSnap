@@ -42,46 +42,73 @@ struct PinWindowCheck {
         for _ in 0..<20 { _ = imageView.performKeyEquivalent(with: zoomOut) }
         let beforeWheel = window.frame.size
         // 鼠标滚轮：向前推为放大，反向为缩小；带 ⌥ 时交给滚动视图。
-        func wheel(_ lines: Int32, flags: CGEventFlags = []) -> NSEvent {
-            let cg = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: lines, wheel2: 0, wheel3: 0)!
+        func wheel(_ delta: Int32, flags: CGEventFlags = [], units: CGScrollEventUnit = .line) -> NSEvent {
+            let cg = CGEvent(scrollWheelEvent2Source: nil, units: units, wheelCount: 1, wheel1: delta, wheel2: 0, wheel3: 0)!
             cg.flags = flags
             return NSEvent(cgEvent: cg)!
         }
         let up = wheel(3)
         let physicalUp = up.isDirectionInvertedFromDevice ? -up.scrollingDeltaY : up.scrollingDeltaY
-        imageView.scrollWheel(with: physicalUp > 0 ? up : wheel(-3))
+        window.sendEvent(physicalUp > 0 ? up : wheel(-3))
         precondition(window.frame.width > beforeWheel.width, "滚轮向前推未放大贴图")
-        imageView.scrollWheel(with: physicalUp > 0 ? wheel(-3) : up)
+        window.sendEvent(physicalUp > 0 ? wheel(-3) : up)
         precondition(abs(window.frame.width - beforeWheel.width) <= 1, "滚轮反向未恢复大小")
-        imageView.scrollWheel(with: wheel(3, flags: .maskAlternate))
+        window.sendEvent(wheel(3, flags: .maskAlternate))
         precondition(abs(window.frame.width - beforeWheel.width) <= 1, "⌥ + 滚轮不应缩放")
         var imageBounds = imageView.convert(imageView.bounds, to: content)
         precondition(abs(window.frame.width - imageBounds.width - 2) <= 1 && abs(window.frame.height - imageBounds.height - 2) <= 1, "滚轮缩放后边框未贴合图片")
-        // 捏合：用系统手势字段合成事件，验证 magnify 路径与去重。
-        func pinch(_ zoom: Double, timestamp: Int64) -> NSEvent {
+        // 从窗口分发像素滚动，普通贴图可直接缩放，长图按住 ⌘ 才缩放。
+        let swipe = wheel(40, units: .pixel)
+        precondition(swipe.hasPreciseScrollingDeltas, "未生成触控板滚动事件")
+        let delta: Int32 = swipe.isDirectionInvertedFromDevice ? -40 : 40
+        window.sendEvent(wheel(delta, units: .pixel))
+        precondition(window.frame.width > beforeWheel.width, "双指上滑未放大贴图")
+        window.sendEvent(wheel(-delta, units: .pixel))
+        precondition(window.frame.size == beforeWheel, "双指下滑未恢复大小")
+        let tallImage = try ImageCodec.context(width: 100, height: 4000).makeImage()!
+        let tall = PinnedImageWindow(image: tallImage, frame: CGRect(x: 100, y: 100, width: 302, height: 402))
+        let tallWindow = tall.window!
+        let originalWidth = tallWindow.frame.width
+        tallWindow.sendEvent(swipe)
+        precondition(tallWindow.frame.width == originalWidth, "长图双指浏览不应缩放")
+        tallWindow.sendEvent(wheel(delta, flags: .maskCommand, units: .pixel))
+        precondition(tallWindow.frame.width > originalWidth, "长图 ⌘ 双指滑动未缩放")
+        tall.close()
+        // 捏合：用系统手势字段合成事件，验证窗口分发、连续增量与去重。
+        func pinch(_ zoom: Double, timestamp: Int64, phase: Int64 = 2) -> NSEvent {
             let cg = CGEvent(source: nil)!
             cg.type = CGEventType(rawValue: 29)!
+            cg.location = CGPoint(x: window.frame.midX, y: NSScreen.screens[0].frame.height - window.frame.midY)
             cg.timestamp = CGEventTimestamp(timestamp)
             cg.setIntegerValueField(CGEventField(rawValue: 110)!, value: 8)
-            cg.setIntegerValueField(CGEventField(rawValue: 132)!, value: 2)
+            cg.setIntegerValueField(CGEventField(rawValue: 132)!, value: phase)
             cg.setDoubleValueField(CGEventField(rawValue: 113)!, value: zoom)
             return NSEvent(cgEvent: cg)!
         }
         let grow = pinch(0.5, timestamp: 1_000_000_000)
         precondition(grow.type == .magnify && abs(grow.magnification - 0.5) < 0.001, "合成捏合事件未被识别为 magnify")
-        imageView.magnify(with: grow)
+        window.sendEvent(pinch(0, timestamp: 900_000_000, phase: 1))
+        window.sendEvent(grow)
         precondition(window.frame.width > beforeWheel.width * 1.4, "捏合未放大贴图：\(window.frame.width) vs \(beforeWheel.width)")
         let afterPinch = window.frame.width
-        imageView.magnify(with: grow)
+        controller.handleMagnify(grow)
         precondition(abs(window.frame.width - afterPinch) <= 1, "同一捏合事件被重复应用")
-        imageView.magnify(with: pinch(-1 / 3, timestamp: 2_000_000_000))
+        window.sendEvent(pinch(-0.25, timestamp: 1_500_000_000))
+        window.sendEvent(pinch(-0.25, timestamp: 2_000_000_000))
+        window.sendEvent(pinch(0, timestamp: 2_100_000_000, phase: 4))
         precondition(abs(window.frame.width - beforeWheel.width) <= 1, "捏合缩小后未恢复：\(window.frame.width) vs \(beforeWheel.width)")
         imageBounds = imageView.convert(imageView.bounds, to: content)
         precondition(abs(window.frame.width - imageBounds.width - 2) <= 1, "捏合后边框未贴合图片")
         precondition(window.screen!.visibleFrame.insetBy(dx: -1, dy: -1).contains(window.frame), "捏合后的贴图超出屏幕可用范围")
+        // 捏合没有绑定贴图窗口时，应用内监听也应按事件坐标找到贴图。
+        controller.present()
+        let beforeLocal = window.frame.width
+        NSApp.sendEvent(pinch(0.2, timestamp: 3_000_000_000, phase: 1))
+        let localWidth = window.frame.width
+        NSApp.sendEvent(pinch(-0.2, timestamp: 3_100_000_000, phase: 4))
+        precondition(localWidth > beforeLocal && window.frame.width == beforeLocal, "应用内捏合未按光标位置转发")
         // 后台捏合：轻截不在前台时，事件 tap 应把落在贴图上的捏合转发给贴图。需要终端已有辅助功能或输入监控权限。
         if CGPreflightListenEventAccess() || AXIsProcessTrusted() {
-            controller.present()
             precondition(PinGestureTap.isActive, "有权限时未安装手势 tap")
             let screenHeight = NSScreen.screens[0].frame.height
             let point = CGPoint(x: window.frame.midX, y: screenHeight - window.frame.midY)
@@ -121,7 +148,7 @@ struct PinWindowCheck {
         menuController.onClose = { closed = true }
         NSApp.sendAction(closeItem.action!, to: closeItem.target, from: closeItem)
         precondition(closed, "菜单未关闭贴图")
-        print("贴图检查通过：快捷键、滚轮与捏合缩放贴合、屏幕边界、双击关闭、菜单关闭。")
+        print("贴图检查通过：快捷键、滚轮、双指滑动、长图浏览、捏合缩放、屏幕边界、双击关闭、菜单关闭。")
     }
 }
 SWIFT

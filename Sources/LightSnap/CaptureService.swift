@@ -90,6 +90,7 @@ enum CaptureService {
 final class CaptureOverlayWindow: NSPanel {
     var cancelAction: (() -> Void)?
     var shortcutAction: ((NSEvent) -> Bool)?
+    var gestureAction: ((NSEvent) -> Bool)?
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
@@ -105,6 +106,9 @@ final class CaptureOverlayWindow: NSPanel {
     }
 
     override func sendEvent(_ event: NSEvent) {
+        // 贴图的滚动视图可能先于图片接收手势，窗口先决定是否用于缩放。
+        if attachedSheet == nil, event.type == .magnify || event.type == .scrollWheel,
+           gestureAction?(event) == true { return }
         if attachedSheet == nil, let cancelAction,
            event.type == .rightMouseDown || (event.type == .keyDown && event.keyCode == 53)
             || (event.type == .leftMouseDown && event.modifierFlags.contains(.control)) {
