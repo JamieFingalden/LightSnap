@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>周末骑行计划</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: system-ui, sans-serif;
+      color: #202d27;
+      background: #faf8ef;
+    }
+
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { width: min(100% - 64px, 880px); margin: 0 auto; }
+    header { padding: 42px 0 26px; }
+    header p { margin: 0; color: #4d5d53; }
+    h1 { margin: 6px 0 10px; font-size: clamp(34px, 6vw, 58px); line-height: 1.1; }
+    h2 { margin: 0 0 10px; font-size: 26px; }
+    p { line-height: 1.6; }
+
+    .overview {
+      padding: 26px 30px;
+      background: #e4efde;
+      border: 1px solid #9cab96;
+      border-radius: 12px;
+    }
+
+    .overview > p { margin: 0; }
+    .stats { display: flex; flex-wrap: wrap; gap: 12px 36px; margin: 18px 0 24px; }
+    .stats div { min-width: 110px; }
+    dt { color: #405346; font-size: 14px; }
+    dd { margin: 4px 0 0; font-size: 24px; font-weight: 700; }
+    .actions { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+
+    button {
+      padding: 10px 18px;
+      border: 1px solid #315944;
+      border-radius: 6px;
+      color: #234934;
+      background: #fffef8;
+      font: inherit;
+      font-weight: 650;
+      cursor: pointer;
+    }
+
+    button:hover, button[aria-pressed="true"] { color: white; background: #315944; }
+    button:focus-visible { outline: 3px solid #704921; outline-offset: 3px; }
+    #details { min-height: 3.2em; margin-top: 14px; }
+    .stops { margin: 32px 0; }
+    .stops h2 { margin-bottom: 18px; }
+
+    .stop {
+      display: grid;
+      grid-template-columns: 130px 1fr;
+      gap: 20px;
+      align-items: center;
+      min-height: 138px;
+      padding: 18px 0;
+      border-top: 1px solid #b9b9a8;
+    }
+
+    .stop h3 { margin: 0 0 6px; font-size: 21px; }
+    .stop p { max-width: 43em; margin: 0; }
+    .marker { padding: 24px 8px; border-radius: 6px; text-align: center; font-size: 25px; font-weight: 700; }
+    .marina { background: #cadfe5; }
+    .pier { background: #eee1b8; }
+    .lighthouse { background: #f3d3c5; }
+    .park { background: #d5e6cc; }
+    .lake { background: #d9d9ed; }
+    .station { background: #eadabe; }
+    footer { padding: 22px 0 44px; border-top: 1px solid #b9b9a8; }
+    footer p { margin: 0; }
+
+    @media (max-width: 520px) {
+      main { width: calc(100% - 32px); }
+      .overview { padding: 20px; }
+      .stop { grid-template-columns: 88px 1fr; gap: 14px; }
+      .marker { font-size: 18px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <p>周六 · 海岸线往返</p>
+      <h1>周末骑行计划</h1>
+      <p>沿海骑到白塔，在松林公园补给，再顺着堤岸回站。</p>
+    </header>
+
+    <section class="overview" aria-labelledby="overview-title">
+      <h2 id="overview-title">滨海绿道</h2>
+      <p>从海湾码头出发，终点可搭乘公共交通。</p>
+      <dl class="stats">
+        <div><dt>距离</dt><dd>18 km</dd></div>
+        <div><dt>预计用时</dt><dd>1 小时 20 分</dd></div>
+        <div><dt>集合时间</dt><dd>09:00</dd></div>
+      </dl>
+      <div class="actions">
+        <button type="button" aria-pressed="false" aria-controls="details" data-copy="从海湾码头沿绿道向东，白塔折返，终点在海湾站。">查看路线</button>
+        <button type="button" aria-pressed="false" aria-controls="details" data-copy="出发前带上水、头盔和补胎工具。松林公园有饮水点。">补给清单</button>
+      </div>
+      <p id="details" role="status">选择一项，查看路线或补给信息。</p>
+    </section>
+
+    <section class="stops" aria-labelledby="stops-title">
+      <h2 id="stops-title">沿途站点</h2>
+      <article class="stop">
+        <div class="marker marina">0 km</div>
+        <div><h3>海湾码头</h3><p>在码头入口集合，出发前检查刹车和车灯。</p></div>
+      </article>
+      <article class="stop">
+        <div class="marker pier">3 km</div>
+        <div><h3>木栈桥</h3><p>坡道转弯处视线较窄，过桥后可以短暂停车看海。</p></div>
+      </article>
+      <article class="stop">
+        <div class="marker lighthouse">8 km</div>
+        <div><h3>白塔观景台</h3><p>到白塔后原路折返，沿绿道前往公园。</p></div>
+      </article>
+      <article class="stop">
+        <div class="marker park">12 km</div>
+        <div><h3>松林公园</h3><p>在饮水点补满水壶，休息后从东门回到堤岸。</p></div>
+      </article>
+      <article class="stop">
+        <div class="marker lake">15 km</div>
+        <div><h3>盐湖堤岸</h3><p>沿湖骑行，经过观鸟平台后向内陆转弯。</p></div>
+      </article>
+      <article class="stop">
+        <div class="marker station">18 km</div>
+        <div><h3>海湾站</h3><p>到站后沿站前广场慢行，在公交站旁结束骑行。</p></div>
+      </article>
+    </section>
+
+    <footer><p>以上路线为演示用虚构数据。</p></footer>
+  </main>
+
+  <script>
+    const actions = document.querySelectorAll('[data-copy]');
+    const details = document.querySelector('#details');
+
+    actions.forEach((button) => {
+      button.addEventListener('click', () => {
+        actions.forEach((action) => action.setAttribute('aria-pressed', String(action === button)));
+        details.textContent = button.dataset.copy;
+      });
+    });
+  </script>
+</body>
+</html>
